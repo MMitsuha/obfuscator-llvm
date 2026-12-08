@@ -1,4 +1,5 @@
 #include "Utils.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 #include <sstream>
@@ -8,10 +9,12 @@ namespace llvm {
 // Shamefully borrowed from ../Scalar/RegToMem.cpp :(
 bool valueEscapes(Instruction *Inst) {
   BasicBlock *BB = Inst->getParent();
-  for (Value::use_iterator UI = Inst->use_begin(), E = Inst->use_end(); UI != E;
-       ++UI) {
-    Instruction *I = cast<Instruction>(*UI);
-    if (I->getParent() != BB || isa<PHINode>(I)) {
+  // Value::use_begin()/use_end() were removed in favour of the users() range.
+  for (User *U : Inst->users()) {
+    Instruction *I = dyn_cast<Instruction>(U);
+    // Anything that is not an instruction living in the same block, plus phi
+    // nodes, makes the value escape.
+    if (I == nullptr || I->getParent() != BB || isa<PHINode>(I)) {
       return true;
     }
   }
@@ -32,12 +35,12 @@ void fixStack(Function *f) {
 
       for (BasicBlock::iterator j = i->begin(); j != i->end(); ++j) {
 
-        if (isa<PHINode>(j)) {
-          PHINode *phi = cast<PHINode>(j);
+        if (isa<PHINode>(&*j)) {
+          PHINode *phi = cast<PHINode>(&*j);
           tmpPhi.push_back(phi);
           continue;
         }
-        if (!(isa<AllocaInst>(j) && j->getParent() == bbEntry) &&
+        if (!(isa<AllocaInst>(&*j) && j->getParent() == bbEntry) &&
             (valueEscapes(&*j) || j->isUsedOutsideOfBlock(&*i))) {
           tmpReg.push_back(&*j);
           continue;
@@ -49,7 +52,10 @@ void fixStack(Function *f) {
     }
 
     for (unsigned int i = 0; i != tmpPhi.size(); ++i) {
-      DemotePHIToStack(tmpPhi.at(i), f->begin()->getTerminator());
+      // DemotePHIToStack no longer takes an insertion Instruction*; the alloca
+      // point is now an optional block iterator, and the default places the
+      // slot in the entry block.
+      DemotePHIToStack(tmpPhi.at(i));
     }
 
   } while (tmpReg.size() != 0 || tmpPhi.size() != 0);
@@ -62,7 +68,7 @@ std::string readAnnotate(Function *f) {
   GlobalVariable *glob =
       f->getParent()->getGlobalVariable("llvm.global.annotations");
 
-  if (glob != NULL) {
+  if (glob != nullptr) {
     // Get the array
     if (ConstantArray *ca = dyn_cast<ConstantArray>(glob->getInitializer())) {
       for (unsigned i = 0; i < ca->getNumOperands(); ++i) {
@@ -109,7 +115,7 @@ bool toObfuscate(bool flag, Function *f, std::string attribute) {
   }
 
   // Check external linkage
-  if (f->hasAvailableExternallyLinkage() != 0) {
+  if (f->hasAvailableExternallyLinkage()) {
     return false;
   }
 

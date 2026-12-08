@@ -31,6 +31,16 @@ extern ManagedStatic<CryptoUtils> cryptoutils;
 
 #define BYTE(x, n) (((x) >> (8 * (n))) & 0xFF)
 
+// Endianness detection.
+//
+// The hand written architecture chain below only covers x86, Alpha, MIPS and
+// SPARC, so on every other target it fell through to the #error -- including
+// AArch64, which is why this plugin could not be built on Apple Silicon. Clang
+// and GCC both define __BYTE_ORDER__ on every target they support, so prefer
+// that and keep the architecture chain only as a fallback for compilers that
+// do not.
+#if !defined(__BYTE_ORDER__)
+
 #if defined(__i386) || defined(__i386__) || defined(_M_IX86) ||                \
     defined(INTEL_CC) || defined(_WIN64) || defined(_WIN32)
 
@@ -81,13 +91,35 @@ extern ManagedStatic<CryptoUtils> cryptoutils;
 
 #endif
 
-//#if defined(__BIG_ENDIAN__) || defined(_BIG_ENDIAN)
-//#define ENDIAN_BIG
-//#endif
+#endif /* !defined(__BYTE_ORDER__) */
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&             \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#ifndef ENDIAN_LITTLE
+#define ENDIAN_LITTLE
+#endif
+#elif defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&              \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#ifndef ENDIAN_BIG
+#define ENDIAN_BIG
+#endif
+#endif
 
 #if !defined(ENDIAN_BIG) && !defined(ENDIAN_LITTLE)
 #error                                                                         \
     "Unknown endianness of the compilation platform, check this header aes_encrypt.h"
+#endif
+
+// Word size. Nothing in this tree reads ENDIAN_32BITWORD / ENDIAN_64BITWORD,
+// but they are kept because downstream Obfuscator-LLVM forks key off them.
+#ifndef ENDIAN_32BITWORD
+#ifndef ENDIAN_64BITWORD
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
+#define ENDIAN_64BITWORD
+#else
+#define ENDIAN_32BITWORD
+#endif
+#endif
 #endif
 
 #ifdef ENDIAN_LITTLE

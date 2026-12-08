@@ -1,7 +1,13 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
+
+// The pass plugin header moved from llvm/Passes/ to llvm/Plugins/ in LLVM 19.
+#if __has_include("llvm/Plugins/PassPlugin.h")
+#include "llvm/Plugins/PassPlugin.h"
+#else
 #include "llvm/Passes/PassPlugin.h"
+#endif
 
 namespace llvm {
 
@@ -48,9 +54,9 @@ bool Dummy::runDummyModule(Module &M) {
   return false;
 }
 
-extern "C" PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK llvmGetPassPluginInfo() {
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
   return {
-      LLVM_PLUGIN_API_VERSION, "Dummy plugin", "v1.0", [](PassBuilder &PB) {
+      LLVM_PLUGIN_API_VERSION, "Dummy plugin", "v1.1", [](PassBuilder &PB) {
         // Add passes that perform peephole optimizations similar to the
         // instruction combiner. These passes will be inserted after each
         // instance of the instruction combiner pass.
@@ -93,48 +99,36 @@ extern "C" PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK llvmGetPassPluginInfo() {
 
         // Add optimization once at the start of the pipeline. This does not
         // apply to 'backend' compiles (LTO and ThinLTO link-time pipelines).
-        PB.registerPipelineStartEPCallback([](ModulePassManager &MPM
-#if LLVM_VERSION_MAJOR >= 12
-                                              ,
-                                              OptimizationLevel O
-#endif
-                                           ) {
-          outs() << "dummy: registerPipelineStartEPCallback callback\n";
-          MPM.addPass(DummyModulePass("PipelineStartEPCallback"));
-        });
+        PB.registerPipelineStartEPCallback(
+            [](ModulePassManager &MPM, OptimizationLevel O) {
+              outs() << "dummy: registerPipelineStartEPCallback callback\n";
+              MPM.addPass(DummyModulePass("PipelineStartEPCallback"));
+            });
 
-#if LLVM_VERSION_MAJOR >= 13
         // Add optimization right after passes that do basic simplification of
         // the input IR.
+        // NOTE: since LLVM 23 these two callbacks also receive the
+        // ThinOrFullLTOPhase.
         PB.registerPipelineEarlySimplificationEPCallback(
-            [](ModulePassManager &MPM, OptimizationLevel O) {
+            [](ModulePassManager &MPM, OptimizationLevel O,
+               ThinOrFullLTOPhase Phase) {
               outs() << "dummy: registerPipelineEarlySimplificationEPCallback "
                         "callback\n";
               MPM.addPass(
                   DummyModulePass("PipelineEarlySimplificationEPCallback"));
             });
-#endif
 
-#if LLVM_VERSION_MAJOR >= 11
-        // Add optimizations at the very end of the function optimization
-        // pipeline.
-        PB.registerOptimizerLastEPCallback(
-            [](ModulePassManager &MPM, OptimizationLevel O) {
-              outs() << "dummy: registerOptimizerLastEPCallback callback\n";
-              MPM.addPass(DummyModulePass("OptimizerLastEPCallback"));
-            });
-#else
         // Add optimizations at the very end of the function optimization
         // pipeline. A key difference between this and the legacy PassManager's
         // OptimizerLast callback is that this extension point is not triggered
         // at O0. Extensions to the O0 pipeline should append their passes to
         // the end of the overall pipeline.
         PB.registerOptimizerLastEPCallback(
-            [](FunctionPassManager &FPM, OptimizationLevel O) {
+            [](ModulePassManager &MPM, OptimizationLevel O,
+               ThinOrFullLTOPhase Phase) {
               outs() << "dummy: registerOptimizerLastEPCallback callback\n";
-              FPM.addPass(DummyFunctionPass("OptimizerLastEPCallback"));
+              MPM.addPass(DummyModulePass("OptimizerLastEPCallback"));
             });
-#endif
 
         PB.registerPipelineParsingCallback(
             [](StringRef Name, FunctionPassManager &FPM,

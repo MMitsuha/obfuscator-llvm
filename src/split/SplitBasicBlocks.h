@@ -7,39 +7,42 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This file contains includes and defines for the flattening pass
+// This file contains includes and defines for the split basicblock pass
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef _FLATTENING_INCLUDES_
-#define _FLATTENING_INCLUDES_
+#ifndef _SPLIT_INCLUDES_
+#define _SPLIT_INCLUDES_
 
 // LLVM include
+#include "utils/Utils.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/IR/Function.h"
+#include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/Local.h" // For DemoteRegToStack and DemotePHIToStack
 
+// Namespace
 namespace llvm {
-struct Flattening {
+struct SplitBasicBlock {
   bool flag;
 
-  Flattening() {}
+  SplitBasicBlock() : flag(true) {}
 
-  bool runFlattening(Function &F);
-  bool flatten(Function *f);
+  bool runSplitBasicBlock(Function &F);
+  void split(Function *f);
+
+  bool containsPHI(BasicBlock *b);
+  void shuffle(std::vector<int> &vec);
 };
 
-struct FlatteningObfuscatorPass
-    : public PassInfoMixin<FlatteningObfuscatorPass>,
-      public Flattening {
-  FlatteningObfuscatorPass();
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &);
+struct SplitBasicBlockPass : public PassInfoMixin<SplitBasicBlockPass>,
+                             public SplitBasicBlock {
+  SplitBasicBlockPass();
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 } // namespace llvm
-
 #endif

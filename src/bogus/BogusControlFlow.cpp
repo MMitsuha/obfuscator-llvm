@@ -86,7 +86,7 @@
 //
 // file   : lib/Transforms/Obfuscation/BogusControlFlow.cpp
 // date   : june 2012
-// version: 1.0
+// version: 2.0
 // author : julie.michielin@gmail.com
 // modifications: pjunod, Rinaldini Julien
 // project: Obfuscator
@@ -97,6 +97,8 @@
 #include "BogusControlFlow.h"
 #include "utils/Utils.h"
 #include "utils/CryptoUtils.h"
+
+#include "llvm/IR/IRBuilder.h"
 
 namespace llvm {
 
@@ -119,17 +121,15 @@ static cl::opt<int>
     ObfProbRate("bcf_prob",
                 cl::desc("Choose the probability [%] each basic blocks will be "
                          "obfuscated by the -bcf pass"),
-                cl::value_desc("probability rate"), cl::init(defaultObfRate),
-                cl::Optional);
+                cl::value_desc("probability rate"), cl::init(defaultObfRate));
 
 static cl::opt<int>
     ObfTimes("bcf_loop",
              cl::desc("Choose how many time the -bcf pass loop on a function"),
-             cl::value_desc("number of times"), cl::init(defaultObfTime),
-             cl::Optional);
+             cl::value_desc("number of times"), cl::init(defaultObfTime));
 
-BogusControlFlow::BogusControlFlow() {}
-BogusControlFlow::BogusControlFlow(bool flag) { this->flag = true; }
+BogusControlFlow::BogusControlFlow() : flag(true) {}
+BogusControlFlow::BogusControlFlow(bool Flag) : flag(Flag) {}
 
 bool BogusControlFlow::runBogusControlFlow(Function &F) {
   // Check if the percentage is correct
@@ -144,7 +144,7 @@ bool BogusControlFlow::runBogusControlFlow(Function &F) {
               "-bcf_prob=x must be 0 < x <= 100";
     return false;
   }
-  // If fla annotations
+  // If bcf annotations
   if (toObfuscate(flag, &F, "bcf")) {
     bogus(F);
     doF(*F.getParent());
@@ -158,6 +158,9 @@ void BogusControlFlow::bogus(Function &F) {
   // For statistics and debug
   ++NumFunction;
   int NumBasicBlocks = 0;
+  // Only read back inside DEBUG_WITH_TYPE, which compiles away in release
+  // builds; silence the resulting -Wunused-but-set-variable.
+  (void)NumBasicBlocks;
   bool firstTime = true; // First time we do the loop in this function
   bool hasBeenModified = false;
   DEBUG_WITH_TYPE("opt",
@@ -250,9 +253,12 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
   // and so on for the first block. We have to let the phi nodes in the first
   // part, because they actually are updated in the second part according to
   // them.
-  BasicBlock::iterator i1 = basicBlock->begin();
-  if (basicBlock->getFirstNonPHIOrDbgOrLifetime())
-    i1 = (BasicBlock::iterator)basicBlock->getFirstNonPHIOrDbgOrLifetime();
+  // getFirstNonPHIOrDbgOrLifetime() used to return an Instruction* (nullable);
+  // it now returns an iterator that is end() when the block holds nothing but
+  // phis, debug records and lifetime markers.
+  BasicBlock::iterator i1 = basicBlock->getFirstNonPHIOrDbgOrLifetime();
+  if (i1 == basicBlock->end())
+    i1 = basicBlock->begin();
 
   /* TODO: find a real fix or try with the probe-stack inline-asm when its
    * ready. See https://github.com/Rust-for-Linux/linux/issues/355. Sometimes
@@ -261,16 +267,10 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
    * To avoid this issue we just split the entry block after the allocas in this
    * case.
    */
-  if (F.hasFnAttribute("probe-stack") &&
-#if LLVM_VERSION_MAJOR < 13
-      (basicBlock == &basicBlock->getParent()->getEntryBlock())
-#else
-      basicBlock->isEntryBlock()
-#endif
-  ) {
+  if (F.hasFnAttribute("probe-stack") && basicBlock->isEntryBlock()) {
     // Find the first non alloca instruction
-    while ((i1 != basicBlock->end()) && isa<AllocaInst>(i1)) {
-      i1++;
+    while ((i1 != basicBlock->end()) && isa<AllocaInst>(&*i1)) {
+      ++i1;
     }
 
     // If there are no other kind of instruction we just don't split that entry
@@ -279,15 +279,12 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
       return;
   }
 
-  Twine *var;
-  var = new Twine("originalBB");
-  BasicBlock *originalBB = basicBlock->splitBasicBlock(i1, *var);
+  BasicBlock *originalBB = basicBlock->splitBasicBlock(i1, "originalBB");
   DEBUG_WITH_TYPE("gen", errs()
                              << "bcf: First and original basic blocks: ok\n");
 
   // Creating the altered basic block on which the first basicBlock will jump
-  Twine *var3 = new Twine("alteredBB");
-  BasicBlock *alteredBB = createAlteredBasicBlock(originalBB, *var3, &F);
+  BasicBlock *alteredBB = createAlteredBasicBlock(originalBB, "alteredBB", &F);
   DEBUG_WITH_TYPE("gen", errs() << "bcf: Altered basic block: ok\n");
 
   // Now that all the blocks are created,
@@ -306,20 +303,28 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
   DEBUG_WITH_TYPE("gen", errs() << "bcf: Value LHS and RHS created\n");
 
   // The always true condition. End of the first block
-  Twine *var4 = new Twine("condition");
+  //
+  // NOTE: built with `new FCmpInst` rather than IRBuilder::CreateFCmp on
+  // purpose. The builder runs its operands through the constant folder, which
+  // folds `fcmp true 1.0, 1.0` down to a plain `true` constant. doF() below
+  // looks for FCMP_TRUE *instructions* to replace, so a folded constant would
+  // silently disable the whole obfuscation.
+  IRBuilder<> HeadBuilder(basicBlock);
   FCmpInst *condition =
-      new FCmpInst(*basicBlock, FCmpInst::FCMP_TRUE, LHS, RHS, *var4);
+      new FCmpInst(FCmpInst::FCMP_TRUE, LHS, RHS, "condition");
+  HeadBuilder.Insert(condition);
   DEBUG_WITH_TYPE("gen", errs() << "bcf: Always true condition created\n");
 
   // Jump to the original basic block if the condition is true or
   // to the altered block if false.
-  BranchInst::Create(originalBB, alteredBB, (Value *)condition, basicBlock);
+  HeadBuilder.CreateCondBr(condition, originalBB, alteredBB);
   DEBUG_WITH_TYPE(
       "gen",
       errs() << "bcf: Terminator instruction in first basic block: ok\n");
 
   // The altered block loop back on the original one.
-  BranchInst::Create(originalBB, alteredBB);
+  IRBuilder<> AlteredBuilder(alteredBB);
+  AlteredBuilder.CreateBr(originalBB);
   DEBUG_WITH_TYPE(
       "gen", errs() << "bcf: Terminator instruction in altered block: ok\n");
 
@@ -333,8 +338,8 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
   BasicBlock::iterator i = originalBB->end();
 
   // Split at this point (we only want the terminator in the second part)
-  Twine *var5 = new Twine("originalBBpart2");
-  BasicBlock *originalBBpart2 = originalBB->splitBasicBlock(--i, *var5);
+  BasicBlock *originalBBpart2 =
+      originalBB->splitBasicBlock(--i, "originalBBpart2");
   DEBUG_WITH_TYPE("gen",
                   errs() << "bcf: Terminator part of the original basic block"
                          << " is isolated\n");
@@ -342,11 +347,11 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
   // of the altered block.. So we erase the terminator created when splitting.
   originalBB->getTerminator()->eraseFromParent();
   // We add at the end a new always true condition
-  Twine *var6 = new Twine("condition2");
+  IRBuilder<> TailBuilder(originalBB);
   FCmpInst *condition2 =
-      new FCmpInst(*originalBB, CmpInst::FCMP_TRUE, LHS, RHS, *var6);
-  BranchInst::Create(originalBBpart2, alteredBB, (Value *)condition2,
-                     originalBB);
+      new FCmpInst(FCmpInst::FCMP_TRUE, LHS, RHS, "condition2");
+  TailBuilder.Insert(condition2);
+  TailBuilder.CreateCondBr(condition2, originalBBpart2, alteredBB);
   DEBUG_WITH_TYPE("gen", errs()
                              << "bcf: Terminator original basic block: ok\n");
   DEBUG_WITH_TYPE("gen", errs() << "bcf: End of addBogusFlow().\n");
@@ -369,7 +374,7 @@ BasicBlock *BogusControlFlow::createAlteredBasicBlock(BasicBlock *basicBlock,
          ++opi) {
       // get the value for the operand
       Value *v = MapValue(*opi, VMap, RF_NoModuleLevelChanges, 0);
-      if (v != 0) {
+      if (v != nullptr) {
         *opi = v;
         DEBUG_WITH_TYPE("gen", errs()
                                    << "bcf: Value's operand has been setted\n");
@@ -377,22 +382,18 @@ BasicBlock *BogusControlFlow::createAlteredBasicBlock(BasicBlock *basicBlock,
     }
     DEBUG_WITH_TYPE("gen", errs() << "bcf: Operands remapped\n");
     // Remap phi nodes' incoming blocks.
-    if (PHINode *pn = dyn_cast<PHINode>(i)) {
-      for (unsigned j = 0, e = pn->getNumIncomingValues(); j != e; ++j) {
+    if (PHINode *pn = dyn_cast<PHINode>(&*i)) {
+      for (unsigned j = 0, numIncoming = pn->getNumIncomingValues(); j != numIncoming; ++j) {
         Value *v = MapValue(pn->getIncomingBlock(j), VMap, RF_None, 0);
-        if (v != 0) {
+        if (v != nullptr) {
           pn->setIncomingBlock(j, cast<BasicBlock>(v));
         }
       }
     }
     DEBUG_WITH_TYPE("gen", errs() << "bcf: PHINodes remapped\n");
-    // Remap attached metadata.
-    SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
-    i->getAllMetadata(MDs);
-    DEBUG_WITH_TYPE("gen", errs() << "bcf: Metadatas remapped\n");
     // important for compiling with DWARF, using option -g.
     i->setDebugLoc(ji->getDebugLoc());
-    ji++;
+    ++ji;
     DEBUG_WITH_TYPE("gen", errs()
                                << "bcf: Debug information location setted\n");
 
@@ -410,68 +411,78 @@ BasicBlock *BogusControlFlow::createAlteredBasicBlock(BasicBlock *basicBlock,
        i != e; ++i) {
     // in the case we find binary operator, we modify slightly this part by
     // randomly insert some instructions
-    if (i->isBinaryOp()) { // binary instructions
-      unsigned opcode = i->getOpcode();
-      BinaryOperator *op, *op1 = NULL;
-      UnaryOperator *op2;
-      Twine *var = new Twine("_");
-      // treat differently float or int
-      // Binary int
-      if (opcode == Instruction::Add || opcode == Instruction::Sub ||
-          opcode == Instruction::Mul || opcode == Instruction::UDiv ||
-          opcode == Instruction::SDiv || opcode == Instruction::URem ||
-          opcode == Instruction::SRem || opcode == Instruction::Shl ||
-          opcode == Instruction::LShr || opcode == Instruction::AShr ||
-          opcode == Instruction::And || opcode == Instruction::Or ||
-          opcode == Instruction::Xor) {
-        for (int random = (int)llvm::cryptoutils->get_range(10); random < 10;
-             ++random) {
-          switch (llvm::cryptoutils->get_range(4)) { // to improve
-          case 0:                                    // do nothing
-            break;
-          case 1:
-            op = BinaryOperator::CreateNeg(i->getOperand(0), *var, &*i);
-            op1 = BinaryOperator::Create(Instruction::Add, op, i->getOperand(1),
-                                         "gen", &*i);
-            break;
-          case 2:
-            op1 = BinaryOperator::Create(Instruction::Sub, i->getOperand(0),
-                                         i->getOperand(1), *var, &*i);
-            op = BinaryOperator::Create(Instruction::Mul, op1, i->getOperand(1),
-                                        "gen", &*i);
-            break;
-          case 3:
-            op = BinaryOperator::Create(Instruction::Shl, i->getOperand(0),
-                                        i->getOperand(1), *var, &*i);
-            break;
-          }
+    if (!i->isBinaryOp())
+      continue;
+
+    unsigned opcode = i->getOpcode();
+    // treat differently float or int
+    // Binary int
+    if (opcode == Instruction::Add || opcode == Instruction::Sub ||
+        opcode == Instruction::Mul || opcode == Instruction::UDiv ||
+        opcode == Instruction::SDiv || opcode == Instruction::URem ||
+        opcode == Instruction::SRem || opcode == Instruction::Shl ||
+        opcode == Instruction::LShr || opcode == Instruction::AShr ||
+        opcode == Instruction::And || opcode == Instruction::Or ||
+        opcode == Instruction::Xor) {
+      for (int random = (int)llvm::cryptoutils->get_range(10); random < 10;
+           ++random) {
+        switch (llvm::cryptoutils->get_range(4)) { // to improve
+        case 0:                                    // do nothing
+          break;
+        case 1: {
+          Value *op =
+              BinaryOperator::CreateNeg(i->getOperand(0), "_", i->getIterator());
+          BinaryOperator::Create(Instruction::Add, op, i->getOperand(1), "gen",
+                                 i->getIterator());
+          break;
+        }
+        case 2: {
+          Value *op1 = BinaryOperator::Create(Instruction::Sub, i->getOperand(0),
+                                              i->getOperand(1), "_", i->getIterator());
+          BinaryOperator::Create(Instruction::Mul, op1, i->getOperand(1), "gen",
+                                 i->getIterator());
+          break;
+        }
+        case 3:
+          BinaryOperator::Create(Instruction::Shl, i->getOperand(0),
+                                 i->getOperand(1), "_", i->getIterator());
+          break;
         }
       }
-      // Binary float
-      if (opcode == Instruction::FAdd || opcode == Instruction::FSub ||
-          opcode == Instruction::FMul || opcode == Instruction::FDiv ||
-          opcode == Instruction::FRem) {
-        for (int random = (int)llvm::cryptoutils->get_range(10); random < 10;
-             ++random) {
-          switch (llvm::cryptoutils->get_range(3)) { // can be improved
-          case 0:                                    // do nothing
-            break;
-          case 1:
-            op2 = UnaryOperator::CreateFNeg(i->getOperand(0), *var, &*i);
-            op1 = BinaryOperator::Create(Instruction::FAdd, op2,
-                                         i->getOperand(1), "gen", &*i);
-            break;
-          case 2:
-            op = BinaryOperator::Create(Instruction::FSub, i->getOperand(0),
-                                        i->getOperand(1), *var, &*i);
-            op1 = BinaryOperator::Create(Instruction::FMul, op,
-                                         i->getOperand(1), "gen", &*i);
-            break;
-          }
+    }
+    // Binary float
+    if (opcode == Instruction::FAdd || opcode == Instruction::FSub ||
+        opcode == Instruction::FMul || opcode == Instruction::FDiv ||
+        opcode == Instruction::FRem) {
+      for (int random = (int)llvm::cryptoutils->get_range(10); random < 10;
+           ++random) {
+        switch (llvm::cryptoutils->get_range(3)) { // can be improved
+        case 0:                                    // do nothing
+          break;
+        case 1: {
+          Value *op2 = UnaryOperator::CreateFNeg(i->getOperand(0), "_", i->getIterator());
+          BinaryOperator::Create(Instruction::FAdd, op2, i->getOperand(1),
+                                 "gen", i->getIterator());
+          break;
+        }
+        case 2: {
+          Value *op = BinaryOperator::Create(Instruction::FSub, i->getOperand(0),
+                                             i->getOperand(1), "_", i->getIterator());
+          BinaryOperator::Create(Instruction::FMul, op, i->getOperand(1), "gen",
+                                 i->getIterator());
+          break;
+        }
         }
       }
-      if (opcode == Instruction::ICmp) { // Condition (with int)
-        ICmpInst *currentI = (ICmpInst *)(&i);
+    }
+    // NOTE: the original code did `ICmpInst *currentI = (ICmpInst *)(&i);`,
+    // i.e. it cast the *address of the loop iterator* to an instruction and
+    // then mutated it. That is undefined behaviour on stack garbage. The
+    // altered block is unreachable by construction (both of its incoming
+    // branches are always-true), so rewriting its comparisons is still safe
+    // obfuscation -- it just has to be done on the real instruction.
+    if (opcode == Instruction::ICmp) { // Condition (with int)
+      if (ICmpInst *currentI = dyn_cast<ICmpInst>(&*i)) {
         switch (llvm::cryptoutils->get_range(3)) { // must be improved
         case 0:                                    // do nothing
           break;
@@ -514,8 +525,9 @@ BasicBlock *BogusControlFlow::createAlteredBasicBlock(BasicBlock *basicBlock,
           break;
         }
       }
-      if (opcode == Instruction::FCmp) { // Conditions (with float)
-        FCmpInst *currentI = (FCmpInst *)(&i);
+    }
+    if (opcode == Instruction::FCmp) { // Conditions (with float)
+      if (FCmpInst *currentI = dyn_cast<FCmpInst>(&*i)) {
         switch (llvm::cryptoutils->get_range(3)) { // must be improved
         case 0:                                    // do nothing
           break;
@@ -563,7 +575,7 @@ BasicBlock *BogusControlFlow::createAlteredBasicBlock(BasicBlock *basicBlock,
   return alteredBB;
 } // end of createAlteredBasicBlock()
 
-/* doFinalization
+/* doF
  *
  * Overwrite FunctionPass method to apply the transformations to the whole
  * module. This part obfuscate all the always true predicates of the module.
@@ -579,112 +591,89 @@ bool BogusControlFlow::doF(Module &M) {
   // functions.
   DEBUG_WITH_TYPE("gen", errs() << "bcf: Starting doFinalization...\n");
 
-  //  The global values
-  Twine *varX = new Twine("x");
-  Twine *varY = new Twine("y");
-  Value *x1 = ConstantInt::get(Type::getInt32Ty(M.getContext()), 0, false);
-  Value *y1 = ConstantInt::get(Type::getInt32Ty(M.getContext()), 0, false);
+  Type *I32Ty = Type::getInt32Ty(M.getContext());
 
-  GlobalVariable *x =
-      new GlobalVariable(M, Type::getInt32Ty(M.getContext()), false,
-                         GlobalValue::CommonLinkage, (Constant *)x1, *varX);
-  GlobalVariable *y =
-      new GlobalVariable(M, Type::getInt32Ty(M.getContext()), false,
-                         GlobalValue::CommonLinkage, (Constant *)y1, *varY);
+  // The global values. doF() is invoked once per obfuscated function, so the
+  // globals are looked up first: the original code allocated a fresh pair of
+  // identically named "x"/"y" globals on every call.
+  GlobalVariable *x = M.getGlobalVariable("x");
+  if (x == nullptr) {
+    x = new GlobalVariable(M, I32Ty, false, GlobalValue::CommonLinkage,
+                           ConstantInt::get(I32Ty, 0), "x");
+  }
+  GlobalVariable *y = M.getGlobalVariable("y");
+  if (y == nullptr) {
+    y = new GlobalVariable(M, I32Ty, false, GlobalValue::CommonLinkage,
+                           ConstantInt::get(I32Ty, 0), "y");
+  }
 
   std::vector<Instruction *> toEdit, toDelete;
-  BinaryOperator *op, *op1 = NULL;
-  LoadInst *opX, *opY;
-  ICmpInst *condition, *condition2;
   // Looking for the conditions and branches to transform
-  for (Module::iterator mi = M.begin(), me = M.end(); mi != me; ++mi) {
-    for (Function::iterator fi = mi->begin(), fe = mi->end(); fi != fe; ++fi) {
-      // fi->setName("");
-      Instruction *tbb = fi->getTerminator();
-      if (tbb->getOpcode() == Instruction::Br) {
-        BranchInst *br = (BranchInst *)(tbb);
-        if (br->isConditional()) {
-          FCmpInst *cond = (FCmpInst *)br->getCondition();
-          unsigned opcode = cond->getOpcode();
-          if (opcode == Instruction::FCmp) {
-            if (cond->getPredicate() == FCmpInst::FCMP_TRUE) {
-              DEBUG_WITH_TYPE("gen",
-                              errs() << "bcf: an always true predicate !\n");
-              toDelete.push_back(cond); // The condition
-              toEdit.push_back(tbb);    // The branch using the condition
-            }
-          }
+  for (Function &F : M) {
+    for (BasicBlock &BB : F) {
+      Instruction *tbb = BB.getTerminator();
+      if (tbb == nullptr)
+        continue;
+      auto *CondBr = dyn_cast<CondBrInst>(tbb);
+      if (CondBr == nullptr)
+        continue;
+      if (auto *Cond = dyn_cast<FCmpInst>(CondBr->getCondition())) {
+        if (Cond->getPredicate() == FCmpInst::FCMP_TRUE) {
+          DEBUG_WITH_TYPE("gen",
+                          errs() << "bcf: an always true predicate !\n");
+          toDelete.push_back(Cond); // The condition
+          toEdit.push_back(tbb);    // The branch using the condition
         }
       }
-      /*
-      for (BasicBlock::iterator bi = fi->begin(), be = fi->end() ; bi != be;
-      ++bi){ bi->setName(""); // setting the basic blocks' names
-      }
-      */
     }
   }
   // Replacing all the branches we found
-  for (std::vector<Instruction *>::iterator i = toEdit.begin();
-       i != toEdit.end(); ++i) {
+  for (Instruction *BrI : toEdit) {
+    auto *Branch = cast<CondBrInst>(BrI);
+    BasicBlock *Succ0 = Branch->getSuccessor(0);
+    BasicBlock *Succ1 = Branch->getSuccessor(1);
+
     // if y < 10 || x*(x+1) % 2 == 0
-    opX = new LoadInst(x->getType()->getPointerElementType(), (Value *)x, "", (*i));
-    opY = new LoadInst(y->getType()->getPointerElementType(), (Value *)y, "", (*i));
+    IRBuilder<> Builder(BrI);
+    Value *opX = Builder.CreateLoad(I32Ty, x, "opX");
+    Value *opY = Builder.CreateLoad(I32Ty, y, "opY");
 
-    op = BinaryOperator::Create(
-        Instruction::Sub, (Value *)opX,
-        ConstantInt::get(Type::getInt32Ty(M.getContext()), 1, false), "", (*i));
-    op1 = BinaryOperator::Create(Instruction::Mul, (Value *)opX, op, "", (*i));
-    op = BinaryOperator::Create(
-        Instruction::URem, op1,
-        ConstantInt::get(Type::getInt32Ty(M.getContext()), 2, false), "", (*i));
-    condition = new ICmpInst(
-        (*i), ICmpInst::ICMP_EQ, op,
-        ConstantInt::get(Type::getInt32Ty(M.getContext()), 0, false));
-    condition2 = new ICmpInst(
-        (*i), ICmpInst::ICMP_SLT, opY,
-        ConstantInt::get(Type::getInt32Ty(M.getContext()), 10, false));
-    op1 = BinaryOperator::Create(Instruction::Or, (Value *)condition,
-                                 (Value *)condition2, "", (*i));
+    Value *sub =
+        Builder.CreateSub(opX, ConstantInt::get(I32Ty, 1), "sub");
+    Value *mul = Builder.CreateMul(opX, sub, "mul");
+    Value *rem = Builder.CreateURem(mul, ConstantInt::get(I32Ty, 2), "rem");
+    Value *condition =
+        Builder.CreateICmp(ICmpInst::ICMP_EQ, rem, ConstantInt::get(I32Ty, 0),
+                           "condition");
+    Value *condition2 =
+        Builder.CreateICmp(ICmpInst::ICMP_SLT, opY, ConstantInt::get(I32Ty, 10),
+                           "condition2");
+    Value *opaque = Builder.CreateOr(condition, condition2, "opaque");
 
-    BranchInst::Create(((BranchInst *)*i)->getSuccessor(0),
-                       ((BranchInst *)*i)->getSuccessor(1), (Value *)op1,
-                       ((BranchInst *)*i)->getParent());
+    Builder.CreateCondBr(opaque, Succ0, Succ1);
     DEBUG_WITH_TYPE("gen", errs() << "bcf: Erase branch instruction:"
-                                  << *((BranchInst *)*i) << "\n");
-    (*i)->eraseFromParent(); // erase the branch
+                                  << *BrI << "\n");
+    BrI->eraseFromParent(); // erase the branch
   }
   // Erase all the associated conditions we found
-  for (std::vector<Instruction *>::iterator i = toDelete.begin();
-       i != toDelete.end(); ++i) {
+  for (Instruction *I : toDelete) {
     DEBUG_WITH_TYPE("gen", errs() << "bcf: Erase condition instruction:"
-                                  << *((Instruction *)*i) << "\n");
-    (*i)->eraseFromParent();
+                                  << *I << "\n");
+    I->eraseFromParent();
   }
 
   // Only for debug
   DEBUG_WITH_TYPE("cfg", errs() << "bcf: End of the pass, here are the "
                                    "graphs after doFinalization\n");
-  for (Module::iterator mi = M.begin(), me = M.end(); mi != me; ++mi) {
-    DEBUG_WITH_TYPE("cfg", errs() << "bcf: Function " << mi->getName() << "\n");
-    DEBUG_WITH_TYPE("cfg", mi->viewCFG());
+  for (Function &F : M) {
+    // Same as above: F is only referenced from DEBUG_WITH_TYPE.
+    (void)F;
+    DEBUG_WITH_TYPE("cfg", errs() << "bcf: Function " << F.getName() << "\n");
+    DEBUG_WITH_TYPE("cfg", F.viewCFG());
   }
 
   return true;
 } // end of doFinalization
-
-LegacyBogusControlFlow::LegacyBogusControlFlow() : FunctionPass(ID) {}
-LegacyBogusControlFlow::LegacyBogusControlFlow(bool flag) : FunctionPass(ID) {
-  this->flag = flag;
-}
-
-/* runOnFunction
- *
- * Overwrite FunctionPass method to apply the transformation
- * to the function. See header for more details.
- */
-bool LegacyBogusControlFlow::runOnFunction(Function &F) {
-  return runBogusControlFlow(F);
-} // end of runOnFunction()
 
 BogusControlFlowPass::BogusControlFlowPass() {
   // TODO
@@ -697,9 +686,5 @@ PreservedAnalyses BogusControlFlowPass::run(Function &F,
   return runBogusControlFlow(F) ? PreservedAnalyses::none()
                                 : PreservedAnalyses::all();
 }
-
-char LegacyBogusControlFlow::ID = 0;
-static RegisterPass<LegacyBogusControlFlow> X("boguscf",
-                                              "inserting bogus control flow");
 
 } // namespace llvm

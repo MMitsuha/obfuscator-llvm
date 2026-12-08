@@ -16,7 +16,6 @@
 
 // LLVM include
 #include "llvm/ADT/Statistic.h"
-#include "llvm/CodeGen/ISDOpcodes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -25,8 +24,8 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
 #include "llvm/IR/Type.h"
-#include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -38,7 +37,7 @@
 namespace llvm {
 struct BogusControlFlow {
   BogusControlFlow();
-  BogusControlFlow(bool flag);
+  explicit BogusControlFlow(bool flag);
   bool flag;
 
   bool runBogusControlFlow(Function &F);
@@ -62,9 +61,9 @@ struct BogusControlFlow {
    */
   BasicBlock *createAlteredBasicBlock(BasicBlock *basicBlock,
                                       const Twine &Name = "gen",
-                                      Function *F = 0);
+                                      Function *F = nullptr);
 
-  /* doFinalization
+  /* doF
    *
    * Overwrite FunctionPass method to apply the transformations to the whole
    * module. This part obfuscate all the always true predicates of the module.
@@ -73,20 +72,6 @@ struct BogusControlFlow {
    */
   bool doF(Module &M);
 };
-
-struct LegacyBogusControlFlow : public FunctionPass, public BogusControlFlow {
-  static char ID; // Pass identification
-  LegacyBogusControlFlow();
-  LegacyBogusControlFlow(bool flag);
-
-  /* runOnFunction
-   *
-   * Overwrite FunctionPass method to apply the transformation
-   * to the function. See header for more details.
-   */
-  bool runOnFunction(Function &F);
-
-}; // end of struct BogusControlFlow : public FunctionPass
 
 struct BogusControlFlowPass : public PassInfoMixin<BogusControlFlowPass>,
                               public BogusControlFlow {
