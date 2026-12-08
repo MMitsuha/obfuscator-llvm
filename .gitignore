@@ -2,3 +2,5 @@ build
 __pycache__/
 target/
 .DS_Store
+obf_reports/
+obf_rt_work/

@@ -42,10 +42,139 @@ endif()
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wno-unused-parameter")
 
-add_library(LLVMObfuscator SHARED src/Plugin.cpp)
+# ---------------------------------------------------------------------------
+# AES stub (string-encryption / VM-bytecode runtime)
+# ---------------------------------------------------------------------------
+# strenc and vm(encBytecode=1) link a small AES-CTR/ChaCha20 decryption stub
+# into the target module. The stub is compiled to LLVM bitcode by clang and
+# embedded as a C array (aes_stub_bc.inc) that the passes parse and link at
+# runtime. Same prerequisites as upstream xollvm: a clang and python3.
+#
+# A standalone (loadable-plugin) build has no in-tree clang target, so an
+# external clang is always used here. Prefer the clang that ships with the
+# LLVM we build against when one is around.
+if(NOT DEFINED AES_STUB_TARGET)
+  set(AES_STUB_TARGET "${LLVM_HOST_TRIPLE}")
+endif()
 
-target_include_directories(LLVMObfuscator PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_include_directories(LLVMObfuscator PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+find_program(OBF_AES_CLANG_EXE
+  NAMES clang clang-23 clang-22 clang-21 clang-20 clang-19
+  HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_LIBRARY_DIRS}/../bin"
+  DOC "clang used to compile the AES stub to LLVM bitcode")
+if(NOT OBF_AES_CLANG_EXE)
+  message(FATAL_ERROR
+    "aes stub: no clang found. Install LLVM's clang (or set -DOBF_AES_CLANG_EXE=/path/to/clang).")
+endif()
+message(STATUS "AES stub compiler: ${OBF_AES_CLANG_EXE}")
+# Variable names expected by src/aes_stub/CMakeLists.txt (upstream xollvm).
+set(_AES_CLANG_EXE "${OBF_AES_CLANG_EXE}")
+set(_AES_CLANG_DEP "")
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_subdirectory(src/aes_stub)
+
+# ---------------------------------------------------------------------------
+# rdtscStretch (anti-decompiler technique)
+# ---------------------------------------------------------------------------
+# Requires LLVM's generated X86 intrinsic headers. Installed LLVM ships them;
+# target-limited SDK builds may not, in which case the technique is off.
+# (Plain EXISTS check: check_include_file_cxx's try_compile does not inherit
+# include_directories().)
+set(OBF_HAVE_INTRINSICS_X86 OFF)
+foreach(_inc_dir IN LISTS LLVM_INCLUDE_DIRS)
+  if(EXISTS "${_inc_dir}/llvm/IR/IntrinsicsX86.h")
+    set(OBF_HAVE_INTRINSICS_X86 ON)
+  endif()
+endforeach()
+option(OBF_ENABLE_RDTSC_STRETCH "Build the x86 rdtscStretch technique"
+       ${OBF_HAVE_INTRINSICS_X86})
+add_compile_definitions(OBF_ENABLE_RDTSC_STRETCH=$<BOOL:${OBF_ENABLE_RDTSC_STRETCH}>)
+if(NOT OBF_ENABLE_RDTSC_STRETCH)
+  message(STATUS "rdtscStretch disabled (llvm/IR/IntrinsicsX86.h not found)")
+endif()
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+# The plugin body is the xollvm engine (merged into this repository), plus the
+# obfuscator-llvm legacy compatibility layer (registration/LegacyCompat.cpp).
+set(OBF_SOURCES
+  src/Utils.cpp
+  src/OpaqueUtils.cpp
+  src/ObfDebug.cpp
+  src/ObfMetrics.cpp
+  src/ObfReport.cpp
+  src/ObfuscationPipeline.cpp
+  src/Substitution.cpp
+  src/BogusControlFlow.cpp
+  src/SplitBasicBlock.cpp
+  src/Flattening.cpp
+  src/MBAUtils.cpp
+  src/MBAObfuscation.cpp
+  src/ConstantEncryption.cpp
+  src/SemanticDiffusion.cpp
+  src/FunctionMerging.cpp
+  src/StringEncryption.cpp
+  src/VirtualCall.cpp
+  src/AntiDecompiler.cpp
+  src/ADec/ArchBackend.cpp
+  src/ADec/Arch_X86_64.cpp
+  src/ADec/Arch_AArch64.cpp
+  src/ADec/GadgetPool.cpp
+  src/ADec/Technique.cpp
+  src/ADec/Tech_AsmGadgets.cpp
+  src/ADec/Tech_IndirectBr.cpp
+  src/ADec/Tech_DeadDecoy.cpp
+  src/ADec/Tech_StackPollution.cpp
+  src/ADec/Tech_CallTrampoline.cpp
+  src/ADec/Tech_AliasConfusion.cpp
+  src/ADec/Tech_FakeLoop.cpp
+  src/ADec/Tech_ConstLaunder.cpp
+  src/AntiOptimizationShield.cpp
+  src/VMPass.cpp
+  src/VMPass_Emitter.cpp
+  src/VMPass_Verifier.cpp
+  src/VMPass_Impl.cpp
+  src/VMPass_AntiDebug.cpp
+  src/VMPass_Crypto.cpp
+  src/VMPass_Dispatch.cpp
+  src/VMPass_Handlers.cpp
+  src/VMPass_Harden.cpp
+  src/VMPass_Nested.cpp
+  src/VMPass_Wrapper.cpp
+  src/VMPass_Decoys.cpp
+  src/EHUtils.cpp
+  src/TargetCompat.cpp
+  src/FunctionObfContextAnalysis.cpp
+  src/ObfuscationAnnotationAnalysis.cpp
+  src/ObfuscationOptions.cpp
+  src/ObfuscationConfig.cpp
+
+  # Registration entry point (getObfuscatorPluginInfo / llvmGetPassPluginInfo)
+  # and the legacy-workflow compatibility layer.
+  src/registration/PluginEntry.cpp
+  src/registration/LegacyCompat.cpp
+)
+
+if(OBF_ENABLE_RDTSC_STRETCH)
+  list(APPEND OBF_SOURCES src/ADec/Tech_RdtscStretch.cpp)
+endif()
+
+# ---------------------------------------------------------------------------
+# Target
+# ---------------------------------------------------------------------------
+add_library(LLVMObfuscator SHARED ${OBF_SOURCES})
+
+# The module's own headers (src/include/llvm/Transforms/Obfuscator/**) and the
+# generated AES bitcode header (build/src/aes_stub/aes_stub_bc.inc).
+target_include_directories(LLVMObfuscator PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/include
+  ${CMAKE_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_BINARY_DIR}/src/aes_stub)
+
+# The AES stub .inc must be generated before any source that includes it is
+# compiled.
+add_dependencies(LLVMObfuscator aes_stub_inc)
 
 # Pick the LLVM libraries to link against.
 #
@@ -69,13 +198,21 @@ if(LLVM_OBFUSCATOR_LLVM_SHARED)
   list(APPEND LLVM_OBFUSCATOR_LIBS "${LLVM_OBFUSCATOR_LLVM_SHARED}")
 else()
   message(STATUS "No shared libLLVM found, linking against LLVM components")
-  # LLVMTransformUtils provides LowerSwitchPass, which the flattening pass
-  # relies on before it can rewrite a function's control flow.
+  # The component list covers what the engine references:
+  #   LLVMTransformUtils -- LowerSwitchPass (flattening), CloneFunction*,
+  #                         PromoteMemToReg, BasicBlockUtils, ...
+  #   LLVMLinker         -- llvm::Linker (strenc / VM AES-stub linking)
+  #   LLVMBitReader      -- BitcodeReader (same)
+  #   LLVMIPO / LLVMScalarOpts -- Transforms/IPO.h, Transforms/Scalar.h
   list(APPEND LLVM_OBFUSCATOR_LIBS
     LLVMCore
     LLVMSupport
     LLVMAnalysis
-    LLVMTransformUtils)
+    LLVMTransformUtils
+    LLVMLinker
+    LLVMBitReader
+    LLVMIPO
+    LLVMScalarOpts)
 endif()
 
 target_link_libraries(LLVMObfuscator ${LLVM_OBFUSCATOR_LIBS})
@@ -86,10 +223,3 @@ if(BUILD_DUMMY)
   target_include_directories(LLVMDummy PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(LLVMDummy ${LLVM_OBFUSCATOR_LIBS})
 endif(BUILD_DUMMY)
-
-add_subdirectory(src/utils)
-
-add_subdirectory(src/bogus)
-add_subdirectory(src/flattening)
-add_subdirectory(src/split)
-add_subdirectory(src/substitution)

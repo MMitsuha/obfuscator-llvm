@@ -100,6 +100,13 @@ cmake -S <PATH/TO/LLVM-OBFUSCATION> -B ~/tmp/llvm-obfuscation-ndk -D LLVM_DIR="$
 cmake --build ~/tmp/llvm-obfuscation-ndk
 ```
 
+The build also needs **python3** and a **clang** to compile the string-encryption
+AES/ChaCha20 runtime stub (`src/aes_stub/`) to bitcode; CMake auto-detects the
+clang that ships with `LLVM_DIR`. If detection picks the wrong one, override it
+with `-DOBF_AES_CLANG_EXE=/path/to/clang`. The `rdtscStretch` anti-decompiler
+technique needs `llvm/IR/IntrinsicsX86.h` and auto-disables when absent
+(`-DOBF_ENABLE_RDTSC_STRETCH=OFF` to force).
+
 #### Cross compile and obfuscate with the NDK for your target device
 
 ```

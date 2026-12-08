@@ -2,36 +2,77 @@
 
 LLVM obfuscation is a LLVM pass plugin, used to apply transformation on [LLVM assembly language](https://llvm.org/docs/LangRef.html) to provide obfuscation.
 
-The four passes are:
+Since the [xollvm](https://github.com/und3ath/xollvm) merge, the plugin body
+is the **annotation-driven xollvm engine** (LLVM 22/23, new pass manager, no
+LLVM source edits), and the classic obfuscator-llvm invocation styles keep
+working through a compatibility layer (`src/registration/LegacyCompat.cpp`).
+See [docs/XOLLVM-MERGE.md](docs/XOLLVM-MERGE.md) for what changed relative to
+upstream xollvm.
 
-| pass name             | what it does                                                        |
-| --------------------- | ------------------------------------------------------------------- |
-| `bogus`               | inserts unreachable "altered" basic blocks plus opaque predicates     |
-| `substitution`        | rewrites `+ - & \| ^` into equivalent but bulkier instruction trees  |
-| `split-basic-blocks`  | splits basic blocks at random points to fragment the CFG             |
-| `flattening`          | collapses a function's CFG into a single dispatch loop                |
+Two ways to drive the passes:
+
+- **Annotation-driven** (xollvm native): mark functions with
+  `__attribute__((annotate("obf: ...")))` and run `-passes=obfuscation` (or
+  `-mllvm -enable-obfuscation` inside clang). Every knob is documented in
+  [docs/USER.md](docs/USER.md) and the cheat-sheet
+  [docs/obf_annotations.h](docs/obf_annotations.h).
+- **Legacy** (this repository's classic surface): `-passes=bogus`,
+  `-passes=mba`, the `LLVM_OBF_*_PASSES` environment variables,
+  `LLVM_OBF_SEED`, and the `-bcf_prob`/`-bcf_loop`/`-split_num`/`-sub_loop`
+  options all still work module-wide, without annotations.
+
+The passes:
+
+| pass ID         | classic name        | what it does                                                        |
+| --------------- | ------------------- | ------------------------------------------------------------------- |
+| `bcf`           | `bogus`             | inserts unreachable "altered" basic blocks plus opaque predicates     |
+| `substitution`  | `substitution`      | rewrites `+ - & \| ^` into equivalent but bulkier instruction trees  |
+| `split`         | `split-basic-blocks`| splits basic blocks at random points to fragment the CFG             |
+| `flattening`    | `flattening`        | collapses a function's CFG into a single dispatch loop                |
+| `mba`           | —                   | mixed boolean-arithmetic rewrites of integer expressions             |
+| `constenc`      | —                   | encrypts scalar constants into runtime-opaque materialisations       |
+| `sdiff`         | —                   | volatile-slot masking that resists local simplification              |
+| `vcall`         | —                   | virtualises direct calls via synthetic vtables                       |
+| `shield`        | —                   | post-hardening volatile barriers and opaque identities               |
+| `adec`          | —                   | anti-decompiler: indirectbr trampolines, asm junk, pointer aliasing  |
+| `vm`            | —                   | code virtualisation: compiles the body into a private bytecode stream|
+| `strenc`        | —                   | module-only: encrypts string literals (ChaCha20/AES in-place stub)   |
+| `fmerge`        | —                   | module-only: merges functions sharing a `group=` label               |
 
 ## Repository layout
 
 ```
 .
-├── CMakeLists.txt          builds both plugins
+├── CMakeLists.txt          builds the plugin (+ optional dummy)
 ├── src/                    the plugin
-│   ├── Plugin.cpp          pass registration + the LLVM_OBF_*_PASSES hooks
-│   ├── Dummy.cpp           a minimal plugin, for testing (BUILD_DUMMY=ON)
-│   ├── bogus/              BogusControlFlow
-│   ├── substitution/       operator substitution
-│   ├── split/              basic-block splitting
-│   ├── flattening/         control-flow flattening
-│   └── utils/              CryptoUtils (AES-CTR PRNG) and helpers
+│   ├── registration/       PluginEntry.cpp (pass registration) +
+│   │                       LegacyCompat.cpp (classic workflow compat layer)
+│   ├── *.cpp               the xollvm engine: one file per pass
+│   │                       (BogusControlFlow, Substitution, SplitBasicBlock,
+│   │                        Flattening, MBAObfuscation, ConstantEncryption,
+│   │                        SemanticDiffusion, VirtualCall, AntiDecompiler,
+│   │                        AntiOptimizationShield, StringEncryption,
+│   │                        FunctionMerging, VMPass_*, Obfuscation*, ...)
+│   ├── ADec/               anti-decompiler technique/gadget backends
+│   ├── aes_stub/           AES-CTR/ChaCha20 runtime stub (compiled to
+│   │                       bitcode at build time, embedded, linked by
+│   │                       strenc/vm at pass runtime)
+│   ├── include/            public headers (llvm/Transforms/Obfuscator/**)
+│   └── Dummy.cpp           a minimal plugin, for testing (BUILD_DUMMY=ON)
 ├── scripts/
 │   ├── cargo-obf-wrapper   cargo rustc-wrapper: obfuscate during `cargo build`
 │   ├── rust-obf.sh         one-command obfuscation of a standalone .rs file
 │   ├── verify.sh           plugin regression matrix (C + Rust, every pass)
-│   └── verify-cargo.sh     end-to-end check for the cargo wrapper
+│   ├── verify-cargo.sh     end-to-end check for the cargo wrapper
+│   └── run-xollvm-tests.sh the xollvm runtime test suite against the plugin
+├── utils/                  xollvm test suite + report tools (python)
 ├── examples/
 │   └── cargo-demo/         a ready-to-build cargo project
 └── docs/
+    ├── USER.md             annotation-driven usage guide (xollvm)
+    ├── VM.md, FMERGE.md, whole-program.md, ...   pass deep-dives
+    ├── obf_annotations.h   drop-in OBF() macro cheat-sheet
+    ├── XOLLVM-MERGE.md     what this repository changed vs upstream xollvm
     └── ANDROID_NDK.md      cross compilation
 ```
 
@@ -41,9 +82,9 @@ Build output lands in `build/` (gitignored): `libLLVMObfuscator.dylib` on macOS,
 ## Compilation
 
 The plugin targets the **new pass manager** and is built against a recent LLVM.
-It is known to build against **LLVM 23**; LLVM 18 or newer should also work
-(the C++ standard and the pass-plugin header location are selected
-automatically).
+The xollvm engine targets **LLVM 22 and 23** (upstream's CI builds both; the
+C++ standard and the pass-plugin header location are selected automatically).
+This repository is verified against **LLVM 23.1.7**.
 
 Here's how you can download, build and install LLVM:
 ```
@@ -77,6 +118,17 @@ If the compilation is successful the plugin is `libLLVMObfuscator.so` (or
 `.dylib` on macOS) and can be used with **clang** (`-fpass-plugin=`), **opt**
 (`-load-pass-plugin`) or **llc**.
 
+Build prerequisites beyond LLVM itself:
+
+- **clang** — used once at build time to compile `src/aes_stub/aes_stub.c`
+  (the string-encryption / VM-bytecode decryption runtime) to LLVM bitcode,
+  which is embedded into the plugin. CMake prefers the clang that ships with
+  the LLVM you point it at; override with `-DOBF_AES_CLANG_EXE=/path/to/clang`.
+- **python3** — runs the bitcode-to-C-array embedding step.
+- **`llvm/IR/IntrinsicsX86.h`** — enables the `rdtscStretch` anti-decompiler
+  technique (`-DOBF_ENABLE_RDTSC_STRETCH=OFF` to skip it; it auto-disables
+  when the header is missing).
+
 ### A note on how the plugin links against LLVM
 
 Distributions that ship *both* static archives and an umbrella shared library
@@ -92,6 +144,56 @@ a crash inside a library pass such as `LowerSwitchPass::run`, that is almost
 always the cause.
 
 ## Usage
+
+### Annotation-driven (xollvm engine)
+
+Annotate the functions you want transformed — everything else is left
+untouched. The spec is a comma-separated pass list with `key=value`
+parameters (full grammar + every knob: [docs/USER.md](docs/USER.md);
+drop-in macros: [docs/obf_annotations.h](docs/obf_annotations.h)):
+
+```c
+#include "obf_annotations.h"
+
+OBF("mba(prob=60), bcf(prob=40,loop=1), split")     /* everyday hardening */
+int checksum(int x) { ... }
+
+OBF_MAX                                              /* VM + everything, heavy */
+int license_ok(const char *key) { ... }
+```
+
+```
+# pre-generate IR
+clang -O1 -S -emit-llvm hello_world.c -o hello_world.ll
+
+# run the module obfuscation entry pass
+opt -S -load-pass-plugin=build/libLLVMObfuscator.dylib \
+    -passes=obfuscation -obf-seed=1 hello_world.ll -o hello_world_obf.ll
+
+# diagnostics / reports (see docs/USER.md)
+opt -disable-output -load-pass-plugin=build/libLLVMObfuscator.dylib \
+    -passes=obf-dump-config -obf-verbose hello.ll          # resolved configs
+opt -load-pass-plugin=build/libLLVMObfuscator.dylib \
+    -passes=obf-metrics hello.ll -o /dev/null > metrics.jsonl
+```
+
+Without annotations you can still apply a spec to **every defined function**
+of a module with `-obf-all` (same grammar as the annotation specs):
+
+```
+opt -S -load-pass-plugin=build/libLLVMObfuscator.dylib -passes=obfuscation \
+    -obf-all="mba,bcf,split,flattening" hello.ll -o hello_obf.ll
+```
+
+and inside clang (no `opt` round-trip):
+
+```
+clang -O2 -fpass-plugin=build/libLLVMObfuscator.dylib \
+      -mllvm -enable-obfuscation -mllvm -obf-all="bcf,split" hello.c -o hello
+```
+
+Individual passes also run directly as named passes (`-passes=mba`,
+`-passes=vm`, `-passes=strenc`, ...) through the compatibility layer below.
 
 ### With clang
 
@@ -111,6 +213,13 @@ For instance if you want to run the flattening, bogus and substitution passes in
 `export LLVM_OBF_SCALAROPTIMIZERLATE_PASSES="flattening, bogus, substitution, split-basic-blocks"`
 
 Refer to the llvm::PassBuilder documentation for more information on each insertion point.
+
+These hooks accept **both** the classic names and the xollvm pass IDs
+(`mba`, `bcf`, `constenc`, `sdiff`, `vcall`, `split`, `flattening`, `shield`,
+`adec`, `vm`, `strenc`, `fmerge`, ...). One semantic change vs the classic
+plugin: the three module-level insertion points (PIPELINESTART,
+PIPELINEEARLYSIMPLIFICATION, OPTIMIZERLASTEP) used to be silently ignored;
+they now inject the listed passes (wrapped in a module-to-function adaptor).
 
 ### With opt
 
@@ -134,10 +243,11 @@ llc --relocation-model=pic -filetype=obj hello_world_obfuscated.ll -o hello_worl
 clang hello_world_obfuscated.o -o hello_world_obfuscated
 ```
 
-Note that `opt` parses its command line *before* it loads pass plugins, so the
-options the plugin registers with `cl::opt` (`-bcf_prob`, `-bcf_loop`,
-`-split_num`, `-sub_loop`) cannot be set on the same `opt` invocation. Use the
-`LLVM_OBF_SEED` environment variable for reproducibility instead.
+Options the plugin registers with `cl::opt` — the legacy knobs (`-bcf_prob`,
+`-bcf_loop`, `-split_num`, `-sub_loop`) and the engine's `-obf-*` options —
+must appear *after* `-load-pass-plugin` on the `opt` command line (the plugin
+loads while that option is parsed). `LLVM_OBF_SEED` works regardless of
+ordering, for reproducibility.
 
 ### With Rust
 
@@ -203,9 +313,13 @@ Two caveats worth knowing:
 - **Only the entry point crosses the FFI boundary.** Anything the driver calls
   must be `#[no_mangle] pub extern "C"`; everything else is compiled as one
   crate and optimises normally.
-- **`flattening` bails on functions with unwinding paths.** Any basic block
-  containing `invoke` or a landing pad makes the whole function be left alone,
-  rather than emit IR the verifier would reject. Functions that allocate
+- **`flattening` and unwinding paths.** The engine is EH-aware (`invoke`
+  normal edges are rerouted through trampolines; EH pads are excluded from
+  flattening), and on top of that this repository caps the SSA
+  demote-to-stack cascade: a function whose cascade does not converge (the
+  upstream hang shape is a rustc `-O0` main with a personality + `invoke`s)
+  is left unflattened -- native and correct -- rather than looping. See
+  [docs/XOLLVM-MERGE.md](docs/XOLLVM-MERGE.md) §2. Functions that allocate
   (`Vec`, `String`, ...) are obfuscated fine.
 
 `./scripts/verify.sh` runs the whole matrix -- every pass on its own and combined,
@@ -295,13 +409,56 @@ Environment variables:
 | variable | effect |
 | --- | --- |
 | `LLVM_OBF_CARGO_DISABLE=1` | pass everything through; equivalent to not installing the wrapper |
-| `LLVM_OBF_CARGO_PASSES` | passes to run (default: all four) |
+| `LLVM_OBF_CARGO_PASSES` | passes to run (default: the four classic ones; xollvm IDs and the `obfuscation` module driver also work) |
+| `LLVM_OBF_CARGO_OPTS` | extra raw `opt` arguments appended after `-load-pass-plugin` -- this is how you **tune parameters** (see below) |
 | `LLVM_OBF_CARGO_ONLY` | comma separated crate names to obfuscate; default is every binary crate |
 | `LLVM_OBF_PLUGIN` | pass plugin path |
 | `LLVM_OBF_LLVM_BIN` | directory holding `opt`/`llc` |
 | `LLVM_OBF_SEED` | forwarded to `opt` for reproducible output |
 | `LLVM_OBF_VERBOSE=1` | trace decisions on stderr |
 | `LLVM_OBF_KEEP_WORK=1` | keep the intermediates (IR, object, archive) for inspection |
+
+#### Tuning parameters under cargo
+
+`LLVM_OBF_CARGO_OPTS` is shlex-split and injected into the wrapper's `opt`
+invocation, so any plugin option works. Two styles:
+
+**A. Classic named passes + knobs** (what the wrapper does by default):
+
+```sh
+LLVM_OBF_CARGO_PASSES="bogus,split-basic-blocks" \
+LLVM_OBF_CARGO_OPTS="-bcf_prob=80 -split_num=4" \
+cargo build --release
+```
+
+Only the four legacy passes have knob equivalents (`-bcf_prob`, `-bcf_loop`,
+`-split_num`, `-sub_loop`); xollvm IDs (`mba`, `vm`, ...) run at their default
+parameters in this style. Add `LLVM_OBF_VERBOSE=1` to see the resolved config
+(`cfg->num=4`, `iterations=N`, ...) on stderr.
+
+**B. Full driver + `-obf-all`** (every knob, per [docs/USER.md](docs/USER.md)):
+
+```sh
+LLVM_OBF_CARGO_PASSES=obfuscation \
+LLVM_OBF_CARGO_OPTS='-obf-all="mba(preset=high),bcf(prob=40),split(num=6),vm(hardened=1)" -obf-seed=1' \
+cargo build --release
+```
+
+`obfuscation` is the module driver: it enforces the canonical pass order,
+applies the IR-growth budget and runs `strenc`/`fmerge` when enabled. Note
+that with `-obf-all` set, the spec is the single source of truth -- list every
+pass you want (Rust sources cannot carry `obf:` annotations).
+
+`cargo clean` between experiments: cargo's fingerprint does not track the
+wrapper's environment variables, so a changed `LLVM_OBF_CARGO_*` alone does
+not trigger a rebuild.
+
+Both styles need the plugin's LLVM (`opt`, `llc`) reachable: either on `PATH`
+(`export PATH="/opt/homebrew/opt/llvm/bin:$PATH"` on Homebrew macOS) or via
+`LLVM_OBF_LLVM_BIN=<dir>`. If a tool is missing the wrapper prints
+`cargo-obf: <tool> not found -- building WITHOUT obfuscation...` and the
+build silently succeeds unobfuscated -- after fixing the environment, run
+`cargo clean` (or `touch src/main.rs`) so the wrapper is invoked again.
 
 `./scripts/verify-cargo.sh` checks the wrapper end to end: it builds a workspace whose
 binary crate depends on a library crate and has a build script, confirms the
@@ -316,13 +473,51 @@ for the one-line repair.
 
 ### Debugging
 
-To allow debugging passes in a deterministic way, the environment variable `LLVM_OBF_SEED` can be set to fix the CryptoUtils seed (used to for all random number generation and
-encryption).
+To allow debugging passes in a deterministic way, the environment variable `LLVM_OBF_SEED` can be set to fix the seed used for all random number generation
+and encryption (the engine's module seed; per-function and per-pass seeds derive from it).
 
-The variable should contain a hex string of 32 characters or 34 characters if prefixed with "0x", for example:
+The variable should contain a hex string (optionally prefixed with "0x") or a
+decimal number, for example:
 `export LLVM_OBF_SEED="0xA04252B187478C00A40BC6D81D1A8A52"`
 
-The environement variable `LLVM_OBF_DEBUG_SEED` can be set to "y" to enable printing the seed everytime the plugin is loaded.
+The equivalent engine options are `-obf-seed=<N>` plus `-obf-deterministic`
+(derive the seed from the module identifier) — see [docs/USER.md](docs/USER.md).
+
+The environement variable `LLVM_OBF_DEBUG_SEED` can be set to "y" to print the resolved module seed
+(`SEED = 0x...`, when the obfuscation analysis runs).
+
+## Limitations
+
+Known issues in the merged engine, all reproducible with
+`./scripts/run-xollvm-tests.sh` (upstream xollvm's CI only smoke-tests; its
+runtime suite is not part of CI):
+
+- **`vm` + variadic calls (fixed here, defensively).** Upstream's VM call
+  handler mis-marshals variadic call sites (corrupted arguments, silently
+  dropped `printf`s — upstream's own `rt_vm_v7_call_vararg` fails its runtime
+  comparison on AArch64 against a pristine build). This repository guards it:
+  a function containing a variadic call is left **native** instead of being
+  virtualized (`src/VMPass_Emitter.cpp`, "Vararg-call guard"). Remove the
+  guard once the handler is fixed upstream.
+- **`vm` anti-debug binding gates on non-Windows.** The `vm_bindadeb_ctor_present`
+  suite gates look for `IsDebuggerPresent` (a Windows API) inside the VM's
+  anti-debug constructor; on macOS/Linux those tests report gate failures
+  although the passes run. Upstream issue, not a merge regression.
+- **`strenc` retention holes.** Strings whose pointers are *passed as call
+  arguments* are still encrypted (the dominant `printf`-style pattern), and
+  storing a string pointer into a same-function stack slot is allowed. A
+  callee that retains an argument pointer past the call, or code that lets
+  the address of such a slot escape, would see a dangling pointer. Pointers
+  that are returned, stored to non-local memory, or retained in global
+  initializers are detected and those strings are left in plaintext
+  (`stringPointerEscapes` in `src/StringEncryption.cpp`).
+- **`flattening` skips non-converging functions.** Where the SSA
+  demote-to-stack cascade does not terminate (upstream bug on
+  invoke/landingpad shapes — rustc `-O0` mains with a personality), the
+  function is left unflattened (native, correct) instead of hanging; see
+  the convergence guard in `docs/XOLLVM-MERGE.md`.
+- **`vm` conflicts with `flattening`** (both restructure the CFG) — the
+  pipeline driver enforces this; pick one per function.
 
 ## Cross compilation
 
@@ -332,3 +527,11 @@ The environement variable `LLVM_OBF_DEBUG_SEED` can be set to "y" to enable prin
 
 This project started from [`Obfuscator-LLVM`](https://github.com/obfuscator-llvm/obfuscator) by the information security group of the University of Applied Sciences and Arts Western Switzerland of Yverdon-les-Bains
 ([HEIG-VD](https://heig-vd.ch/international)).
+
+Since the xollvm merge, the plugin engine is [`und3ath/xollvm`](https://github.com/und3ath/xollvm)
+(Apache-2.0 WITH LLVM-exception, see [LICENSE-XOLLVM.TXT](LICENSE-XOLLVM.TXT));
+the legacy obfuscator-llvm code that remains (scripts, tooling, the original
+pass lineage) is under the UIUC/NCSA-style
+[Obfuscator-LLVM license](LICENSE-OBFUSCATOR.TXT). Changes this repository
+made on top of upstream xollvm are listed in
+[docs/XOLLVM-MERGE.md](docs/XOLLVM-MERGE.md).

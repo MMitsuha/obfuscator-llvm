@@ -30,7 +30,13 @@
 #       --llvm-bin DIR    directory holding opt/llc
 #   -h, --help
 #
-# Available passes: bogus, substitution, split-basic-blocks, flattening
+# Available passes (classic names and xollvm IDs both work):
+#   bogus/bcf, substitution/sub, split-basic-blocks/split, flattening/fla,
+#   mba, constenc/cenc, sdiff, vcall, shield, adec, vm/virtualize, strenc,
+#   fmerge
+#   e.g. -p "mba,bcf,split" or -p "vm" -- see docs/USER.md for parameters
+#   (named-pass invocation applies the passes module-wide; for per-function
+#   annotation-driven obfuscation use opt -passes=obfuscation directly)
 #
 # With a plain `prog.rs` (no --lib/--driver) the script rewrites
 #

@@ -23,7 +23,21 @@ failure here degrades to a normal build instead of breaking `cargo build`.
 
 Environment:
   LLVM_OBF_PLUGIN        pass plugin (.dylib/.so); default: <repo root>/build/libLLVMObfuscator.{dylib,so}
-  LLVM_OBF_CARGO_PASSES  comma separated passes; default: all four
+  LLVM_OBF_CARGO_PASSES  comma separated passes; default: the four classic
+                         ones (bogus,substitution,split-basic-blocks,
+                         flattening). xollvm IDs also work: mba, constenc,
+                         sdiff, vcall, shield, adec, vm, strenc, fmerge.
+                         The module driver is also accepted:
+                         LLVM_OBF_CARGO_PASSES=obfuscation
+  LLVM_OBF_CARGO_OPTS    extra raw arguments appended to the opt invocation
+                         (after -load-pass-plugin, shlex-split, so quote
+                         values containing spaces). This is how you tune
+                         parameters, e.g.:
+                           LLM_OBF_CARGO_OPTS='-obf-all="mba(preset=high),
+                             bcf(prob=40),split(num=6)" -obf-seed=1'
+                         or the legacy knobs:
+                           LLM_OBF_CARGO_OPTS='-bcf_prob=80 -split_num=4'
+                         See docs/USER.md for every knob.
   LLVM_OBF_CARGO_DISABLE set to 1 to pass everything through
   LLVM_OBF_CARGO_ONLY    comma separated crate names to obfuscate (default: all bin crates)
   LLVM_OBF_SEED          forwarded to opt for reproducible output
@@ -33,6 +47,7 @@ Environment:
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -47,6 +62,11 @@ DISABLED = os.environ.get("LLVM_OBF_CARGO_DISABLE", "") == "1"
 PASSES = os.environ.get(
     "LLVM_OBF_CARGO_PASSES", "bogus,substitution,split-basic-blocks,flattening"
 )
+# Extra raw opt arguments (parameter tuning: -obf-all="...", -obf-seed=N,
+# legacy knobs, budgets, ...). shlex-split so quoted values survive; placed
+# after -load-pass-plugin so the plugin's own cl::opts are registered before
+# they are parsed.
+EXTRA_OPTS = shlex.split(os.environ.get("LLVM_OBF_CARGO_OPTS", ""))
 ONLY = {
     n.strip()
     for n in os.environ.get("LLVM_OBF_CARGO_ONLY", "").split(",")
@@ -274,11 +294,17 @@ def should_obfuscate(inv):
         log("crate %r not in LLVM_OBF_CARGO_ONLY" % name)
         return False
     if not find_plugin():
-        notice("pass plugin not found")
+        notice("pass plugin not found -- building WITHOUT obfuscation. "
+               "Build it first (cmake -B build && ninja -C build) or point "
+               "LLVM_OBF_PLUGIN at an existing libLLVMObfuscator.{dylib,so}.")
         return False
     for tool in ("opt", "llc", "ar"):
         if not find_tool(tool):
-            notice("%s not found" % tool)
+            notice("%s not found -- building WITHOUT obfuscation. Put the "
+                   "LLVM that matches the plugin on PATH (e.g. "
+                   "export PATH=\"/opt/homebrew/opt/llvm/bin:$PATH\" on "
+                   "Homebrew macOS), or set LLVM_OBF_LLVM_BIN to its bin "
+                   "dir, then `cargo clean` and rebuild." % tool)
             return False
     return True
 
@@ -380,8 +406,9 @@ def obfuscate(rustc, inv, args):
 
         # --- 2. obfuscate --------------------------------------------------
         obf_path = os.path.join(work, "crate_obf.ll")
-        obf_cmd = [opt, "-S", "-load-pass-plugin=%s" % plugin,
-                   "-passes=%s" % PASSES, ir_path, "-o", obf_path]
+        obf_cmd = [opt, "-S", "-load-pass-plugin=%s" % plugin]
+        obf_cmd += EXTRA_OPTS
+        obf_cmd += ["-passes=%s" % PASSES, ir_path, "-o", obf_path]
         if run(obf_cmd) != 0:
             log("opt failed")
             return None
@@ -450,7 +477,10 @@ def main():
     if inv.is_probe() or not should_obfuscate(inv):
         return run([rustc] + args)
 
-    notice("obfuscating crate %r with passes: %s" % (inv.crate_name, PASSES))
+    notice("obfuscating crate %r with passes: %s%s" % (
+        inv.crate_name, PASSES,
+        (" opts: " + " ".join(shlex.quote(o) for o in EXTRA_OPTS))
+        if EXTRA_OPTS else ""))
 
     # Produce cargo's dep-info first: it is what drives rebuilds, and it does
     # not need codegen.
