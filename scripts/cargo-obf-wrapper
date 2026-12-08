@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""A `cargo` rustc-wrapper that applies the LLVMObfuscator passes.
+
+Cargo hands every rustc invocation to `$RUSTC_WRAPPER <rustc> <args...>`. This
+wrapper recognises the ones that build a *binary* crate, and routes them
+through the IR round trip instead of letting rustc codegen directly:
+
+    rewrite `fn main()`  ->  `#[no_mangle] pub extern "C" fn __cargo_obf_main()`
+    rustc --crate-type=lib --emit=llvm-ir
+    opt -load-pass-plugin=<plugin> -passes=<passes>
+    llc -filetype=obj ; ar rcs
+    rustc <generated shim> -l static=<lib>   <- rustc does the final link
+
+The last step has to be rustc: the object still carries undefined references
+into std/core/alloc, and symbols such as `___rust_alloc` are injected by the
+compiler rather than living in any sysroot rlib, so linking with clang by hand
+cannot resolve them.
+
+Everything else -- capability probes (`rustc -vV`, `rustc - --print=file-names`),
+proc-macro and build-script crates, library crates, and any invocation where
+obfuscation is disabled or fails -- is passed straight through to rustc, so a
+failure here degrades to a normal build instead of breaking `cargo build`.
+
+Environment:
+  LLVM_OBF_PLUGIN        pass plugin (.dylib/.so); default: <repo root>/build/libLLVMObfuscator.{dylib,so}
+  LLVM_OBF_CARGO_PASSES  comma separated passes; default: all four
+  LLVM_OBF_CARGO_DISABLE set to 1 to pass everything through
+  LLVM_OBF_CARGO_ONLY    comma separated crate names to obfuscate (default: all bin crates)
+  LLVM_OBF_SEED          forwarded to opt for reproducible output
+  LLVM_OBF_VERBOSE       set to 1 to trace decisions on stderr
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(os.path.realpath(__file__)))
+# This script lives in <repo>/scripts, while the plugin is built into
+# <repo>/build.
+REPO_ROOT = os.path.dirname(HERE)
+
+VERBOSE = os.environ.get("LLVM_OBF_VERBOSE", "") == "1"
+DISABLED = os.environ.get("LLVM_OBF_CARGO_DISABLE", "") == "1"
+PASSES = os.environ.get(
+    "LLVM_OBF_CARGO_PASSES", "bogus,substitution,split-basic-blocks,flattening"
+)
+ONLY = {
+    n.strip()
+    for n in os.environ.get("LLVM_OBF_CARGO_ONLY", "").split(",")
+    if n.strip()
+}
+
+
+def log(msg):
+    if VERBOSE:
+        print("cargo-obf: %s" % msg, file=sys.stderr)
+
+
+# Cargo hands rustc a jobserver through CARGO_MAKEFLAGS. Python's subprocess
+# closes every descriptor above 2 by default, so without pass_fds the rustc we
+# spawn cannot reconnect and prints "failed to connect to jobserver".
+def jobserver_fds():
+    mf = os.environ.get("CARGO_MAKEFLAGS", "")
+    m = re.search(r"--jobserver-(?:auth|fds)=(\d+),(\d+)", mf)
+    if not m:
+        return ()
+    fds = []
+    for group in m.groups():
+        for part in group.split(","):
+            if part.isdigit():
+                fds.append(int(part))
+    return tuple(fds)
+
+
+PASS_FDS = jobserver_fds()
+
+
+def notice(msg):
+    """Printed unconditionally.
+
+    Without this the wrapper is completely silent on a successful build, so
+    "did the passes actually run?" is unanswerable from `cargo build` alone --
+    and a stale target/ directory makes cargo skip the rebuild entirely, which
+    looks exactly like obfuscation not working. These are the few events worth
+    surfacing without asking for LLVM_OBF_VERBOSE.
+    """
+    print("cargo-obf: %s" % msg, file=sys.stderr)
+
+
+def run(cmd):
+    log("exec: %s" % " ".join(cmd))
+    return subprocess.call(cmd, pass_fds=PASS_FDS)
+
+
+def find_tool(name):
+    if os.environ.get("LLVM_OBF_LLVM_BIN"):
+        cand = os.path.join(os.environ["LLVM_OBF_LLVM_BIN"], name)
+        if os.path.exists(cand):
+            return cand
+    found = shutil.which(name)
+    return found
+
+
+def find_plugin():
+    p = os.environ.get("LLVM_OBF_PLUGIN")
+    if p:
+        return p if os.path.exists(p) else None
+    for suffix in (".dylib", ".so"):
+        cand = os.path.join(REPO_ROOT, "build", "libLLVMObfuscator" + suffix)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+# `fn main()` / `pub fn main()` / `fn main() -> T`, but not `async fn main`.
+MAIN_RE = re.compile(
+    r'^([ \t]*)(?:#!\[[^\]]*\][ \t]*)?(?:pub[ \t]+)?fn[ \t]+main[ \t]*\([ \t]*\)'
+    r'((?:[ \t]*->[ \t]*[^\{]+)?)[ \t]*\{',
+    re.M,
+)
+
+ENTRY = "__cargo_obf_main"
+
+
+def rewrite_main(text):
+    """Rewrite `fn main()` into an exported entry point.
+
+    Returns (new_text, ok, reason). `ok` is False when the source has no
+    plain `fn main()`, or when its signature is one the shim cannot forward
+    faithfully -- in particular a return type, because the generated driver
+    calls the entry point and discards whatever comes back, which would
+    silently drop the process exit code. Falling back to a normal build is
+    always preferable to shipping a binary that exits wrong.
+    """
+    m = MAIN_RE.search(text)
+    if not m:
+        return text, False, "no plain `fn main()` found"
+    ret = (m.group(2) or "").strip()
+    if ret and ret != "-> !":
+        return text, False, ("`fn main() %s` has a return type; the shim driver "
+                             "cannot forward it without losing the exit code"
+                             % ret)
+    replaced = MAIN_RE.sub(
+        lambda g: '%s#[no_mangle] pub extern "C" fn %s(){' % (g.group(1), ENTRY),
+        text,
+        count=1,
+    )
+    return replaced, True, ""
+
+
+class Invoc(object):
+    def __init__(self, args):
+        self.crate_name = None
+        self.crate_types = []
+        self.emits = []
+        self.out_dir = None
+        self.outputs = []
+        self.inputs = []
+        self.edition = None
+        self.opt_level = None
+        self.debuginfo = None
+        # Ready-to-splice `--extern NAME=PATH` pairs. The IR pass and the shim
+        # link both have to carry them, otherwise a bin crate that calls into a
+        # library dependency fails to resolve those symbols.
+        self.externs = []
+        self.other = []
+        i = 0
+        n = len(args)
+        while i < n:
+            a = args[i]
+            if a == "--crate-name" and i + 1 < n:
+                self.crate_name = args[i + 1]
+                i += 2
+                continue
+            if a.startswith("--crate-name="):
+                self.crate_name = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a == "--crate-type" and i + 1 < n:
+                self.crate_types.append(args[i + 1])
+                i += 2
+                continue
+            if a.startswith("--crate-type="):
+                self.crate_types.append(a.split("=", 1)[1])
+                i += 1
+                continue
+            if a == "--emit" and i + 1 < n:
+                self.emits.append(args[i + 1])
+                i += 2
+                continue
+            if a.startswith("--emit="):
+                self.emits.append(a.split("=", 1)[1])
+                i += 1
+                continue
+            if a == "--out-dir" and i + 1 < n:
+                self.out_dir = args[i + 1]
+                i += 2
+                continue
+            if a.startswith("--out-dir="):
+                self.out_dir = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a == "-o" and i + 1 < n:
+                self.outputs.append(args[i + 1])
+                i += 2
+                continue
+            if a == "--edition" and i + 1 < n:
+                self.edition = args[i + 1]
+                i += 2
+                continue
+            if a.startswith("--edition="):
+                self.edition = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a == "-C" and i + 1 < n:
+                code = args[i + 1]
+                if code.startswith("opt-level="):
+                    self.opt_level = code.split("=", 1)[1]
+                elif code.startswith("debuginfo="):
+                    self.debuginfo = code.split("=", 1)[1]
+                i += 2
+                continue
+            if a.startswith("-C"):
+                code = a[2:]
+                if code.startswith("opt-level="):
+                    self.opt_level = code.split("=", 1)[1]
+                elif code.startswith("debuginfo="):
+                    self.debuginfo = code.split("=", 1)[1]
+                i += 1
+                continue
+            if a == "--extern" and i + 1 < n:
+                self.externs += ["--extern", args[i + 1]]
+                i += 2
+                continue
+            if a.startswith("--extern="):
+                self.externs += ["--extern", a.split("=", 1)[1]]
+                i += 1
+                continue
+            if a.endswith(".rs") and not a.startswith("-"):
+                self.inputs.append(a)
+                i += 1
+                continue
+            self.other.append(a)
+            i += 1
+
+    def is_probe(self):
+        if any(x.startswith("--print") for x in self.other) or any(
+            x.startswith("--print") for x in sys.argv[2:]
+        ):
+            return True
+        if self.crate_name == "___" or self.crate_name is None:
+            return True
+        return False
+
+
+def should_obfuscate(inv):
+    if DISABLED:
+        log("disabled by LLVM_OBF_CARGO_DISABLE")
+        return False
+    if "bin" not in inv.crate_types:
+        log("crate type %s is not bin" % (inv.crate_types,))
+        return False
+    if not inv.inputs:
+        log("no input file")
+        return False
+    name = inv.crate_name or ""
+    if name.startswith("build_script"):
+        log("build script, skipping")
+        return False
+    if ONLY and name not in ONLY:
+        log("crate %r not in LLVM_OBF_CARGO_ONLY" % name)
+        return False
+    if not find_plugin():
+        notice("pass plugin not found")
+        return False
+    for tool in ("opt", "llc", "ar"):
+        if not find_tool(tool):
+            notice("%s not found" % tool)
+            return False
+    return True
+
+
+# Cargo flags that only steer where rustc writes its output, or that are
+# meaningless for an IR-only pass. Everything else is carried over verbatim --
+# --cfg and --check-cfg above all, because they decide what actually gets
+# compiled, and dropping them would make the obfuscated binary disagree with
+# the plain one about conditional compilation.
+_IR_DROP_VALUE = {"--crate-type", "--emit", "--out-dir", "-o", "--edition",
+                  "--error-format", "--json"}
+_IR_DROP_CODEGEN = ("incremental", "metadata")
+
+
+def filter_for_ir(args):
+    out = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a in _IR_DROP_VALUE:
+            i += 2
+            continue
+        if a.startswith("--") and "=" in a:
+            if a.split("=", 1)[0] in _IR_DROP_VALUE:
+                i += 1
+                continue
+        elif a.startswith("-o") and len(a) > 2:
+            i += 1
+            continue
+        if a == "-C" and i + 1 < n:
+            code = args[i + 1]
+            if not code.startswith(_IR_DROP_CODEGEN):
+                out += ["-C", code]
+            i += 2
+            continue
+        if a.startswith("-C"):
+            code = a[2:]
+            if not code.startswith(_IR_DROP_CODEGEN):
+                out.append(a)
+            i += 1
+            continue
+        if a.endswith(".rs"):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def obfuscate(rustc, inv, args):
+    plugin = find_plugin()
+    opt = find_tool("opt")
+    llc = find_tool("llc")
+    ar = find_tool("ar")
+
+    src_path = inv.inputs[0]
+    with open(src_path, "r", encoding="utf-8") as fh:
+        original = fh.read()
+
+    rewritten, ok, reason = rewrite_main(original)
+    if not ok:
+        notice("skipping %s: %s" % (src_path, reason))
+        return None
+
+    work = tempfile.mkdtemp(prefix="cargo-obf-")
+    try:
+        lib_src = os.path.join(work, "obf_lib.rs")
+        with open(lib_src, "w", encoding="utf-8") as fh:
+            fh.write(rewritten)
+
+        out_dir = inv.out_dir or work
+        os.makedirs(out_dir, exist_ok=True)
+        ir_path = os.path.join(work, "crate.ll")
+
+        # --- 1. emit IR for the rewritten library crate -------------------
+        # Keep cargo's own flags and override only the ones that matter here.
+        ir_cmd = [rustc] + filter_for_ir(args)
+        ir_cmd += ["--crate-type=lib", "--emit=llvm-ir",
+                   "-Ccodegen-units=1", "-C", "debuginfo=0",
+                   "--out-dir=" + work]
+        if inv.edition:
+            ir_cmd.append("--edition=" + inv.edition)
+        ir_cmd.append(lib_src)
+        if run(ir_cmd) != 0:
+            log("IR emission failed")
+            return None
+        if not os.path.exists(ir_path):
+            # rustc names it after the crate; find whatever .ll appeared.
+            produced = [
+                os.path.join(work, f)
+                for f in os.listdir(work)
+                if f.endswith(".ll")
+            ]
+            if not produced:
+                log("no .ll produced")
+                return None
+            ir_path = produced[0]
+
+        # --- 2. obfuscate --------------------------------------------------
+        obf_path = os.path.join(work, "crate_obf.ll")
+        obf_cmd = [opt, "-S", "-load-pass-plugin=%s" % plugin,
+                   "-passes=%s" % PASSES, ir_path, "-o", obf_path]
+        if run(obf_cmd) != 0:
+            log("opt failed")
+            return None
+        with open(ir_path, "r", encoding="utf-8", errors="replace") as fh:
+            before = sum(1 for _ in fh)
+        with open(obf_path, "r", encoding="utf-8", errors="replace") as fh:
+            after = sum(1 for _ in fh)
+        notice("IR lines: %d -> %d" % (before, after))
+
+        # --- 3. lower and archive -----------------------------------------
+        obj_path = os.path.join(work, "crate_obf.o")
+        if run([llc, "-filetype=obj", obf_path, "-o", obj_path]) != 0:
+            log("llc failed")
+            return None
+        lib_path = os.path.join(work, "libcargo_obf.a")
+        if run([ar, "rcs", lib_path, obj_path]) != 0:
+            log("ar failed")
+            return None
+
+        # --- 4. link a shim driver; rustc supplies the runtime ------------
+        shim = os.path.join(work, "shim.rs")
+        # rustc only links an --extern rlib that the crate actually uses, and
+        # the shim uses none of them -- yet the obfuscated object still calls
+        # into every library dependency. Reference each one so it gets linked.
+        shim_uses = []
+        for k in range(0, len(inv.externs) - 1, 2):
+            if inv.externs[k] == "--extern":
+                name = inv.externs[k + 1].split("=", 1)[0]
+                if name:
+                    shim_uses.append("use %s as _;" % name.replace("-", "_"))
+        with open(shim, "w", encoding="utf-8") as fh:
+            fh.write('extern "C" { fn %s(); }\n' % ENTRY)
+            for line in shim_uses:
+                fh.write(line + "\n")
+            fh.write("fn main() { unsafe { %s() } }\n" % ENTRY)
+
+        bin_name = inv.outputs[0] if inv.outputs else (
+            os.path.join(out_dir, (inv.crate_name or "crate")))
+        # Same flag handling as the IR pass: keep cargo's -C settings (they
+        # change runtime behaviour, overflow checks among them) and the externs
+        # the obfuscated object needs resolved, and override only the output
+        # steering.
+        link_cmd = [rustc] + filter_for_ir(args)
+        if inv.edition:
+            link_cmd.append("--edition=" + inv.edition)
+        link_cmd += [shim, "-L", work, "-l", "static=cargo_obf", "-o", bin_name]
+        if run(link_cmd) != 0:
+            log("shim link failed")
+            return None
+        return bin_name
+    finally:
+        if os.environ.get("LLVM_OBF_KEEP_WORK", "") == "1":
+            log("keeping intermediates in %s" % work)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+    if len(sys.argv) < 2:
+        return subprocess.call(sys.argv[1:]) if len(sys.argv) > 1 else 1
+
+    rustc = sys.argv[1]
+    args = sys.argv[2:]
+    inv = Invoc(args)
+
+    if inv.is_probe() or not should_obfuscate(inv):
+        return run([rustc] + args)
+
+    notice("obfuscating crate %r with passes: %s" % (inv.crate_name, PASSES))
+
+    # Produce cargo's dep-info first: it is what drives rebuilds, and it does
+    # not need codegen.
+    dep_only = [a for a in args]
+    for idx, a in enumerate(dep_only):
+        if a == "--emit" and idx + 1 < len(dep_only):
+            dep_only[idx + 1] = "dep-info"
+        elif a.startswith("--emit="):
+            dep_only[idx] = "--emit=dep-info"
+    if run([rustc] + dep_only) != 0:
+        log("dep-info pass failed; falling back to a normal build")
+        return run([rustc] + args)
+
+    produced = obfuscate(rustc, inv, args)
+    if produced is None:
+        log("obfuscation skipped; running the normal build")
+        return run([rustc] + args)
+
+    notice("obfuscated binary written to %s" % produced)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

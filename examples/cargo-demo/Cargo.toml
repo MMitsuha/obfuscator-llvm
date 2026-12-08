@@ -1,0 +1,12 @@
+[package]
+name = "cargo-demo"
+version = "0.1.0"
+edition = "2021"
+
+# No dependencies: the example builds offline and stays fast.
+[dependencies]
+
+[profile.release]
+# Keep the example's own code small enough that the obfuscation growth is
+# visible rather than drowned out by std.
+lto = false
