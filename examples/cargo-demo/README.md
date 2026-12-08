@@ -181,19 +181,53 @@ cmp /tmp/plain target/release/cargo-demo && echo "identical - not obfuscated" \
   || echo "differs - obfuscation applied"
 ```
 
-## Known cosmetic warning
+## Fixing `rust-objcopy` / `libLLVM.dylib` warnings
 
-On a machine where `rust-objcopy` cannot run, `cargo build --release` through
-the wrapper prints:
+`cargo build --release` through the wrapper can print:
 
 ```
 warning: stripping debug info with `rust-objcopy` failed: signal: 6 (SIGABRT)
+  = note: dyld: Library not loaded: @rpath/libLLVM.dylib
+          Referenced from: .../lib/rustlib/<host>/bin/rust-objcopy
+          Reason: tried: '.../lib/rustlib/<host>/bin/../lib/libLLVM.dylib' (no such file)
 ```
 
-This comes from the release profile's `-C strip=debuginfo` reaching the driver
-link step. The binary is produced and runs correctly either way; debug builds
-do not pass that flag and stay quiet. It is a property of the local
-`rust-objcopy`, not of the obfuscation.
+This is not caused by the obfuscation. The release profile passes
+`-C strip=debuginfo`, and the wrapper's driver link is what reaches
+`rust-objcopy`. On some rustup installs `rust-objcopy` cannot start at all,
+because its rpath is `@loader_path/../lib` -- which resolves to
+`<sysroot>/lib/rustlib/<host>/lib/` -- while rustup actually ships
+`libLLVM.dylib` one level up, in `<sysroot>/lib/`.
+
+Repair it by putting the library where the rpath looks for it:
+
+```sh
+SYSROOT=$(rustc --print sysroot)
+HOST=$(rustc -vV | awk '/^host: /{print $2}')
+ln -sfn "$SYSROOT/lib/libLLVM.dylib" \
+        "$SYSROOT/lib/rustlib/$HOST/lib/libLLVM.dylib"
+```
+
+Confirm with:
+
+```sh
+"$SYSROOT/lib/rustlib/$HOST/bin/rust-objcopy" --version
+# llvm-objcopy, compatible with GNU objcopy
+```
+
+The symlink points at the `libLLVM.dylib` from the *same* toolchain, so the
+version matches what `rust-objcopy` was built against. Two notes:
+
+- **`rustup update` replaces the toolchain and removes the symlink.** Re-run
+  the command above after upgrading.
+- Without the fix the build still succeeds and the binary still runs; it just
+  keeps the debug information it would have stripped, so the release binary is
+  noticeably larger (about 509 KB instead of 472 KB on the example).
+
+An alternative that needs no filesystem change is to export
+`DYLD_LIBRARY_PATH="$SYSROOT/lib"` in the shell that runs cargo. macOS strips
+`DYLD_*` variables for SIP-protected binaries, but `rust-objcopy` under
+`~/.rustup` is not one.
 
 ## Verifying the whole thing
 

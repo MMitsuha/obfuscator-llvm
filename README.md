@@ -308,6 +308,12 @@ binary crate depends on a library crate and has a build script, confirms the
 binary is obfuscated while the library, the proc-macro and the build script are
 not, and that the obfuscated and plain binaries produce identical output.
 
+If `cargo build --release` through the wrapper prints
+`stripping debug info with rust-objcopy failed`, that is a rustup packaging
+quirk rather than anything to do with the passes -- see
+[examples/cargo-demo/README.md](examples/cargo-demo/README.md#fixing-rust-objcopy--libLLVMdylib-warnings)
+for the one-line repair.
+
 ### Debugging
 
 To allow debugging passes in a deterministic way, the environment variable `LLVM_OBF_SEED` can be set to fix the CryptoUtils seed (used to for all random number generation and
