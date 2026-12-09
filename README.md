@@ -73,7 +73,8 @@ The passes:
 │   └── run-xollvm-tests.sh the xollvm runtime test suite against the plugin
 ├── tests/                  xollvm test suite + report tools (python)
 ├── examples/
-│   └── cargo-demo/         a ready-to-build cargo project
+│   ├── cargo-demo/         a ready-to-build cargo project (Rust)
+│   └── cpp-demo/           a ready-to-build clang++ project (C++, annotated)
 ├── LICENSES/               third-party licences (xollvm, obfuscator-llvm)
 └── docs/
     ├── USER.md             annotation-driven usage guide (xollvm)
@@ -217,6 +218,14 @@ Individual passes also run directly as named passes (`-passes=mba`,
 This plugin can be used with clang's switch `-fpass-plugin`:
 
 `clang -fpass-plugin=<path/to/llvm/obfuscation>/libLLVMObfuscator.so hello_world.c -o hello_world`
+
+**There is a working, verified example in
+[`examples/cpp-demo`](examples/cpp-demo/README.md)** -- an annotated C++
+license validator whose per-function `obf:` specs (`mba`, `bcf`, `split`,
+`flattening`, `vcall`, `strenc`, `vm`) are applied by a single
+`clang++ -fpass-plugin=... -mllvm -enable-obfuscation` command. Its
+`build.sh` also demonstrates the `opt` round-trip and the annotation-free
+`-obf-all` mode.
 
 You can chose to insert passes in the optimization pipeline by setting the following environment variables before running clang:
 - LLVM_OBF_PEEPHOLE_PASSES
