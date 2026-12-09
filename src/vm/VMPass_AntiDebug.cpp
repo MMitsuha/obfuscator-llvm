@@ -482,7 +482,7 @@ void VMImpl::buildAntiDebugGate(VMEngine::SharedState* SS) {
 
 // .init_array anti-debug key-mask fold ─
 // Builds a per-function constructor that runs BEFORE the AES bytecode-decrypt
-// ctor (priority 100 vs 65535 -- see buildEncryptCtor) and folds the
+// ctor (priority 100 vs 101 -- see buildEncryptCtor) and folds the
 // debugger-detection result directly into the masked AES round-key global
 // (@fn.vm.aes.rk / GVAESExpandedKey) instead of poisoning a salt value that
 // a patched detection call can simply avoid triggering.
@@ -617,7 +617,7 @@ void VMImpl::buildAntiDebugKeyBindCtor() {
 	}
 	CB2.CreateRetVoid();
 
-	// Priority 100: strictly before buildEncryptCtor's AES ctor (65535), so
+	// Priority 100: strictly before buildEncryptCtor's AES ctor (101), so
 	// the round-key global is corrupted (or not) before it gets unmasked.
 	appendToGlobalCtors(M, Fn, 100, nullptr);
 

@@ -236,7 +236,39 @@ void VMImpl::buildBytecodeGlobal() {
 }
 
 
-//  buildCalleeGlobal 
+// Append entries to the module's llvm.used list so the optimizer and codegen
+// keep the referenced functions alive. llvm.used is the one mechanism both
+// GlobalDCE/internalize and codegen honour unconditionally.
+// An existing llvm.used (clang emits an empty [0 x ptr] placeholder) is
+// erased and rebuilt with the exact new type: setInitializer alone would
+// leave the old value type behind and the verifier rejects the mismatch,
+// and the global has no IR users, so erasing is safe.
+static void markCalleesUsed(Module& M, ArrayRef<Constant*> Fns) {
+	Type* PtrTy = PointerType::get(M.getContext(), 0);
+	SmallVector<Constant*, 16> Elems;
+	if (GlobalVariable* Used = M.getGlobalVariable("llvm.used")) {
+		if (auto* CA = dyn_cast<ConstantArray>(Used->getInitializer()))
+			for (Use& U : CA->operands())
+				Elems.push_back(cast<Constant>(U.get()));
+		Used->dropAllReferences();
+		Used->eraseFromParent();
+	}
+	for (Constant* C : Fns) {
+		bool Dup = false;
+		for (Constant* E : Elems)
+			if (E == C) { Dup = true; break; }
+		if (!Dup)
+			Elems.push_back(C);
+	}
+	if (Elems.empty())
+		return;
+	auto* ArrTy = ArrayType::get(PtrTy, Elems.size());
+	auto* Init = ConstantArray::get(ArrTy, Elems);
+	new GlobalVariable(M, ArrTy, /*isConstant=*/false,
+		GlobalValue::AppendingLinkage, Init, "llvm.used");
+}
+
+//  buildCalleeGlobal
 
 void VMImpl::buildCalleeGlobal() {
 	if (E.CalleeTab.empty()) return;
@@ -244,6 +276,47 @@ void VMImpl::buildCalleeGlobal() {
 	// Existing: emit GVCallees [C x ptr]
 	SmallVector<Constant*, 8> Cs;
 	for (Value* V : E.CalleeTab) Cs.push_back(cast<Constant>(V));
+
+	// Keep-alive for internal callees. Once a function's native body is
+	// replaced by the dispatcher, this table is often the ONLY remaining
+	// reference to an internal-linkage helper it called -- and the module
+	// driver runs vm at PIPELINESTART, before clang's optimizer. The
+	// optimizer then deletes helpers with no native callers (private-data
+	// relocations do not count as uses), leaving an unsatisfiable symbol at
+	// link time. Reproduced with the macOS SDK FD_ISSET inline chains in
+	// fio's helper_thread.o (__darwin_check_fd_set referenced from
+	// l___darwin_fd_isset.vm.callees). External-linkage functions are never
+	// DCE'd and declarations have no body, so only non-external definitions
+	// need marking.
+	SmallVector<Constant*, 8> KeepAlive;
+	for (Constant* C : Cs) {
+		Value* V = C;
+		while (auto* CE = dyn_cast<ConstantExpr>(V)) {
+			if (CE->getOpcode() != Instruction::BitCast &&
+				CE->getOpcode() != Instruction::AddrSpaceCast)
+				break;
+			V = CE->getOperand(0);
+		}
+		auto* CF = dyn_cast<Function>(V);
+		if (!CF || CF->isDeclaration())
+			continue; // external declarations resolve from libraries at link
+		// C99 `inline` / SDK header chains (macOS FD_ISSET) arrive as
+		// available_externally: the body is present for optimization but
+		// codegen never emits it, and once the only native caller was
+		// virtualised the inliner drops the body -- llvm.used cannot hold
+		// it (available_externally means "never emit" by definition) --
+		// leaving the table reference dangling at link time. Promote to
+		// internal so a real local definition is emitted; an external
+		// definition of the same name in another TU cannot collide,
+		// because internal symbols are file-local.
+		if (CF->getLinkage() == GlobalValue::AvailableExternallyLinkage)
+			CF->setLinkage(GlobalValue::InternalLinkage);
+		if (!CF->hasExternalLinkage())
+			KeepAlive.push_back(CF);
+	}
+	if (!KeepAlive.empty())
+		markCalleesUsed(M, KeepAlive);
+
 	auto* ATy = ArrayType::get(PtrTy, Cs.size());
 	// writable when hardened (callee XOR ctor modifies in-place)
 	GVCallees = new GlobalVariable(M, ATy,
@@ -329,6 +402,26 @@ void VMImpl::buildEncryptCtor() {
 						MDFlags->eraseFromParent();
 					if (Linker::linkModules(M, std::move(StubM), 0)) {
 						errs() << "[vm] linkModules failed for AES stub\n";
+					} else {
+						// Harden the freshly linked stub entries to private
+						// linkage. They arrive as external (hidden-visibility)
+						// C definitions, so without this every TU that enables
+						// vm carries its own external strong copy of
+						// __obf_aes_ctr_decrypt & co and a multi-TU link dies
+						// with duplicate symbols (reproduced on fio: 102
+						// objects each exporting T ___obf_aes_*). This mirrors
+						// what StrEncImpl::hardenStubFunctions already does on
+						// the strenc path. Linkage-only: seeds/attrs stay the
+						// strenc pass's business.
+						for (Function& SF : M) {
+							if (!SF.getName().starts_with("__aes_") &&
+								!SF.getName().starts_with("__obf_aes_") &&
+								!SF.getName().starts_with("__strenc_"))
+								continue;
+							if (SF.isDeclaration())
+								continue;
+							SF.setLinkage(GlobalValue::PrivateLinkage);
+						}
 					}
 				}
 				else {
@@ -461,7 +554,20 @@ void VMImpl::buildEncryptCtor() {
 	}
 	AB.CreateRetVoid();
 
-	appendToGlobalCtors(M, CtorFn, 65535, nullptr);
+	// Priority 101 -- NOT the default 65535 band. The decrypt ctor must run
+	// before any user constructor that (indirectly) calls a virtualised
+	// function: with 65535 a same-priority user ctor (e.g. fio's
+	// __attribute__((constructor)) helpers, which the frontend appends
+	// earlier in llvm.global_ctors) wins the tie and executes the engine on
+	// still-encrypted bytecode -- a wild-pointer fault at dyld init time
+	// (reproduced with lib/prio_tree.o and a minimal ctor->vm-function
+	// case). 101 keeps the ordering contract with the anti-debug key-fold
+	// ctor (priority 100, must corrupt the masked key BEFORE this ctor
+	// unmasks it) and lands ahead of default-priority user ctors on both
+	// ELF and Mach-O. The integrity-hash / callee-XOR ctors stay at 65535:
+	// they only observe state the decrypt ctor already established, so
+	// running them last (as before) preserves their relative order.
+	appendToGlobalCtors(M, CtorFn, 101, nullptr);
 
 	if (ObfVerbose)
 		errs() << "[vm] AES-CTR ctor built for '" << F.getName()

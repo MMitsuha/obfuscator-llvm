@@ -38,6 +38,7 @@
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include "llvm/Transforms/Obfuscator/AntiDecompiler.h"
 #include "llvm/Transforms/Obfuscator/AntiOptimizationShield.h"
@@ -224,6 +225,30 @@ void addPassesFromList(FunctionPassManager &FPM, StringRef List) {
       continue; // unknown / module-only: skipped, as the classic plugin did
     gLegacySpec.Add(Canon);
     gLegacySpec.Publish();
+    if (Canon == "vm") {
+      // vm appends engine/handler functions to the module while it runs.
+      // At a function-level insertion point it lands inside clang's
+      // devirt<4> CGSCC pipeline, where those appended functions invalidate
+      // the LazyCallGraph and clang crashes in
+      // updateCGAndAnalysisManagerForPass -- reproduced on any TU where vm
+      // virtualises at least one function (fio's crc/*.c table-driven
+      // loops; a bare arithmetic function survives, so the crash is
+      // shape-dependent and not worth chasing further). The module-level
+      // points -- LLVM_OBF_PIPELINESTART_PASSES and the obfuscation driver
+      // (-enable-obfuscation / -obf-all) -- are vm's supported home; the
+      // named `opt -passes=vm` path is unaffected (no CGSCC there).
+      static bool Warned = false;
+      if (!Warned) {
+        Warned = true;
+        errs() << "obf-compat: warning: 'vm' requested through a "
+                  "function-level LLVM_OBF_*_PASSES hook was skipped -- "
+                  "virtualisation appends functions while it runs, which is "
+                  "unsafe inside clang's CGSCC optimization pipeline. Use "
+                  "LLVM_OBF_PIPELINESTART_PASSES=vm (module level) or "
+                  "-mllvm -enable-obfuscation -mllvm -obf-all=vm instead.\n";
+      }
+      continue;
+    }
     addLegacyFunctionPass(FPM, Canon);
   }
 }

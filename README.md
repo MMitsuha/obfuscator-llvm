@@ -247,6 +247,17 @@ plugin: the three module-level insertion points (PIPELINESTART,
 PIPELINEEARLYSIMPLIFICATION, OPTIMIZERLASTEP) used to be silently ignored;
 they now inject the listed passes (wrapped in a module-to-function adaptor).
 
+> **`vm` caveat**: virtualisation appends engine functions to the module
+> while it runs, which is not safe at the three *function-level* insertion
+> points (PEEPHOLE, SCALAROPTIMIZERLATE, VECTORIZERSTART) -- they run inside
+> clang's CGSCC pipeline, where the appended functions invalidate the
+> LazyCallGraph and clang crashes. Requesting `vm` there skips it with a
+> one-time `obf-compat:` warning. Use `LLVM_OBF_PIPELINESTART_PASSES=vm`
+> (module level) or `-mllvm -enable-obfuscation -mllvm -obf-all=vm` instead.
+> `tests/test_vm_integration.py` covers this and the other multi-TU vm
+> integration contracts (stub linkage, callee-table keep-alive, decrypt-ctor
+> priority vs user constructors).
+
 ### With opt
 
 [`opt`](https://llvm.org/docs/CommandGuide/opt.html) can be used to apply specific passes from LLVM-IR you
