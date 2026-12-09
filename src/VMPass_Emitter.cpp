@@ -8,7 +8,9 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -19,6 +21,8 @@
 #include "llvm/Config/llvm-config.h" // LLVM_VERSION_MAJOR
 
 #include "llvm/Transforms/Obfuscator/VMPass_ISA.h"
+
+#include <cstdlib>
 
 using namespace llvm;
 
@@ -50,6 +54,19 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		Op == Instruction::SDiv || Op == Instruction::UDiv ||
 		Op == Instruction::SRem || Op == Instruction::URem) {
 		if (Ty->isIntegerTy(32) || Ty->isIntegerTy(64)) return 5;
+		// Narrow logic ops ride the i32 vreg file: bool/byte slots hold
+		// canonical 0/1 resp. 0-255 (every producer -- loads zext, casts mask,
+		// call returns zext+mask, args zext -- canonicalises), so and/or/xor
+		// at i32 width are exact i1/i8/i16 semantics (rustc emits
+		// `xor i1 %b, true` for `!b`, `and i8 %x, 31` in str/search glue).
+		// Shifts/div on narrow widths are left unsupported (shift amounts and
+		// carry/poison semantics would not survive i32-width execution).
+		if (Ty->isIntegerTy() &&
+			(Ty->getIntegerBitWidth() == 1 ||
+			 Ty->getIntegerBitWidth() == 8 ||
+			 Ty->getIntegerBitWidth() == 16) &&
+			(Op == Instruction::And || Op == Instruction::Or ||
+			 Op == Instruction::Xor)) return 5;
 		markUnsupported(I); return 0;
 	}
 	// float binary ops
@@ -97,6 +114,15 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		Type* T1 = CI->getOperand(1)->getType();
 		if (T0->isIntegerTy(32) && T1->isIntegerTy(32)) return 5;
 		if (T0->isIntegerTy(64) && T1->isIntegerTy(64)) return 5;
+		// Narrow integer compares (i1/i8/i16) ride the i32 vreg file: every
+		// producer of a narrow value canonicalises it there (loads zext, casts
+		// mask, call returns zext), so an i32-width OP_ICMP is exact for all
+		// predicates -- unsigned by construction, signed on non-negative
+		// values. rustc emits `icmp eq i16`/`icmp ne i8` in slice/str search
+		// glue. Pointer compares never reach here (Tier H desugars them to
+		// ptrtoint+i64 in the normaliser).
+		if (T0->isIntegerTy() && T1 == T0 && T0->getIntegerBitWidth() <= 16)
+			return 5;
 		markUnsupported(I); return 0;
 	}
 
@@ -104,6 +130,18 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		unsigned W = I->getOperand(0)->getType()->getIntegerBitWidth();
 		if (Ty->isIntegerTy(32) && (W == 1 || W == 8 || W == 16)) return 4;
 		if (Ty->isIntegerTy(64) && (W == 1 || W == 8 || W == 16 || W == 32)) return 4;
+		// Narrow destinations ride the i32 vreg file: `zext i1 %b to i8` is how
+		// rustc materialises a bool into a u8 (storage, comparisons, bit
+		// patterns). CK_ZEXT1 (src & 1) yields a canonical 0/1 -- a valid i8
+		// or i16 value; CK_ZEXT8 covers zext i8 -> i16. Only low bits of the
+		// source matter for these kinds, so any source canonicalisation holds.
+		if (Ty->isIntegerTy()) {
+			unsigned DW = Ty->getIntegerBitWidth();
+			if (DW > 32) { markUnsupported(I); return 0; }
+			if (W == 1 && DW >= 8) return 4;   // dst i8/i16 (i32 handled above)
+			if (W == 8 && DW == 16) return 4;  // dst i16
+			markUnsupported(I); return 0;
+		}
 		markUnsupported(I); return 0;
 	}
 	if (Op == Instruction::SExt) {
@@ -117,6 +155,17 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		Type* STy = I->getOperand(0)->getType();
 		if (STy->isIntegerTy(32) && (W == 1 || W == 8 || W == 16)) return 4;
 		if (STy->isIntegerTy(64) && (W == 1 || W == 8 || W == 16 || W == 32)) return 4;
+		// Narrow sources ride the i32 vreg file: `trunc nuw i8 %x to i1` is
+		// rustc's i8->bool conversion. CK_TRUNC1 (src & 1) reads bit 0 -- the
+		// trunc result is exact for ANY upper-bit content of the source vreg;
+		// CK_TRUNC8 (src & 0xFF) likewise for trunc i16 -> i8.
+		if (STy->isIntegerTy()) {
+			unsigned SW = STy->getIntegerBitWidth();
+			if (SW > 32) { markUnsupported(I); return 0; }
+			if (W == 1 && SW >= 8) return 4;    // src i8/i16 (i32 handled above)
+			if (W == 8 && SW == 16) return 4;   // src i16
+			markUnsupported(I); return 0;
+		}
 		markUnsupported(I); return 0;
 	}
 	if (Op == Instruction::Select) {
@@ -169,7 +218,9 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		markUnsupported(I); return 0;
 	}
 	if (Op == Instruction::IntToPtr) {
-		if (Ty->isPointerTy() && I->getOperand(0)->getType()->isIntegerTy(32)) return 3;
+		Type* STy = I->getOperand(0)->getType();
+		if (Ty->isPointerTy() &&
+			(STy->isIntegerTy(32) || STy->isIntegerTy(64))) return 3;
 		markUnsupported(I); return 0;
 	}
 	if (Op == Instruction::Load) {
@@ -178,6 +229,15 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 			Ty->isPointerTy() ||
 			Ty->isDoubleTy())
 			return 3;
+		// i1 loads stay unsupported ON PURPOSE: `load i1` only arises from
+		// demoting `phi i1` (clang/rustc short-circuit && patterns). Accepting
+		// them virtualises such functions, and a short-circuit flag inside a
+		// long-running loop then pays full interpreter cost per iteration
+		// (the differential test suite's adversarial 4e9-iteration inputs turn
+		// minutes-scale runs into timeouts). Rust-side bool logic that the VM
+		// must handle needs only i1 binops (and/or/xor) and narrow call
+		// returns -- both supported. A proper i1 PHI scalarisation (i32-backed
+		// demotion) is the follow-up if this ever becomes worth the risk.
 		if (Ty->isFloatTy()) return 3;  // OP_LOAD_F32 — same encoding, different width semantics
 		markUnsupported(I);
 		return 0;
@@ -189,8 +249,11 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 			VT->isIntegerTy(32) || VT->isIntegerTy(64) ||
 			VT->isPointerTy())
 			return 3;
-		if (VT->isDoubleTy()) return 3;        // OP_STORE_F  — 8-byte	
-		if (VT->isFloatTy())  return 3;        // OP_STORE_F32 — 4-byte  
+		// i1 stores: see the load note above -- `store i1` arises from demoted
+		// `phi i1` short-circuit patterns; staying unsupported keeps those
+		// functions native instead of interpreter-slow on adversarial loops.
+		if (VT->isDoubleTy()) return 3;        // OP_STORE_F  — 8-byte
+		if (VT->isFloatTy())  return 3;        // OP_STORE_F32 — 4-byte
 		markUnsupported(I);
 		return 0;
 	}
@@ -228,6 +291,12 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		auto* CI = cast<CallInst>(I); unsigned NA = CI->arg_size();
 
 		if (auto* F = CI->getCalledFunction())
+			// Intrinsics can never ride OP_CALL: registering one in the callee
+			// table takes its address, and LLVM forbids using an intrinsic as
+			// a value ("Invalid user of intrinsic instruction"). The VM
+			// normaliser's Tier F rewrites whitelisted intrinsic calls to
+			// wrapper functions before emission; anything still intrinsic here
+			// is unsupported and safe-skips.
 			if (F->isIntrinsic()) { markUnsupported(I); return 0; }
 
 
@@ -255,7 +324,11 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		// Actually: fn(1) + nargs(1) + flags(1) + types_lo(1) + types_hi(1) + args(NA) = 5+NA
 		(void)Hdr;
 		if (Ty->isVoidTy())         return 6 + NA;  // opc + fn + nargs + flags + tylo + tyhi + args
-		if (Ty->isIntegerTy(32) || Ty->isPointerTy()) return 7 + NA;  // dst + above
+		// Narrow integer returns (zeroext i1/i8/i16 -- Rust bools) ride
+		// OP_CALL_INT: the engine's per-FTy case calls with an exact-width
+		// type and zexts into the i32 register-file slot.
+		if ((Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 32) ||
+			Ty->isPointerTy()) return 7 + NA;  // dst + above
 		if (Ty->isIntegerTy(64))    return 7 + NA;  // OP_CALL_INT64
 		if (Ty->isFloatTy() || Ty->isDoubleTy()) return 7 + NA;  // OP_CALL_F
 		markUnsupported(I); return 0;
@@ -281,8 +354,13 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		Type* RT = RV->getType();
 		if (RT->isPointerTy()) return 2;
 		if (RT->isIntegerTy() && RT->getIntegerBitWidth() <= 32) return 2;
-		if (RT->isIntegerTy(64)) return 2;                    // OP_RET_INT vreg64 
+		if (RT->isIntegerTy(64)) return 2;                    // OP_RET_INT vreg64
 		if (RT->isFloatTy() || RT->isDoubleTy()) return 2;    // OP_RET_F freg
+		// Aggregate return: OP_RET_VOID (1 byte). The value already lives in
+		// its representation alloca (the bytecode wrote the leaves); the
+		// wrapper loads it back through the preg slot recorded in AggRetPreg.
+		if (isVecAggType(RT) && AggReprsPtr && AggReprsPtr->count(RV))
+			return 1;
 
 		markUnsupported(I); return 0;
 	}
@@ -422,6 +500,356 @@ void BytecodeEmitter::scanSuperOps(Function& F) {
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// F11: liveness-based slot recycling
+//
+// initLiveBlocks()    -- runs at the top of run(), before ANY slot allocation:
+//                        indexes the function's blocks, builds the all-blocks
+//                        mask for exclusive (dedicated) values and zeroes the
+//                        per-bank slot records. Over kMaxMaskBlocks disables
+//                        recycling entirely, so such functions keep the
+//                        historical hard-cap behavior byte-identically.
+// computeLiveMasks()  -- runs after the superOps scan (fused-away values are
+//                        not pool) and before pre-assignment (pool slot
+//                        allocations see their records): classifies the
+//                        recyclable pool, pins aggregate-return
+//                        representations, computes block-granularity liveness
+//                        by KILL-corrected fixpoint and fills each pool value's
+//                        live-block mask + in-block interval envelope.
+// findRecyclableSlot()-- the overflow-only allocator hook (header).
+//
+// The four new* allocators consult these records ONLY when their bank hits the
+// 250-slot cap; every non-overflowing function keeps byte-identical slot
+// assignment. See VMPass_Emitter.h for the soundness argument.
+//===----------------------------------------------------------------------===//
+
+void BytecodeEmitter::initLiveBlocks(Function& F) {
+	LiveRecycling = false;
+	NumLiveBlocks = 0;
+	LiveBlockIdx.clear();
+	PoolValueIdx.clear();
+	PoolInfos.clear();
+	PoolBank.clear();
+	ConstPool.clear();
+	ConstPreVR = ConstPreVR64 = ConstPrePR = ConstPreFR = false;
+
+	unsigned Total = F.size();   // basic-block count
+	if (Total == 0 || Total > kMaxMaskBlocks) return;  // recycling off
+
+	NumLiveBlocks = Total;
+	unsigned I = 0;
+	for (BasicBlock& BB : F) LiveBlockIdx[&BB] = I++;
+
+	AllLiveMask = LiveMask();
+	for (unsigned B = 0; B < NumLiveBlocks; ++B) AllLiveMask.setBit(B);
+
+	// Zero the per-bank slot records (fresh per run; members are
+	// default-initialized, but state must never leak between runs).
+	for (unsigned S = 0; S < kSlotCap; ++S) {
+		VRRecs.Union[S]    = LiveMask();  VRRecs.Env[S].clear();
+		VR64Recs.Union[S]  = LiveMask();  VR64Recs.Env[S].clear();
+		PRRecs.Union[S]    = LiveMask();  PRRecs.Env[S].clear();
+		FRRecs.Union[S]    = LiveMask();  FRRecs.Env[S].clear();
+	}
+	LiveRecycling = true;
+}
+
+int BytecodeEmitter::findRecyclableSlot(const PoolInfo& PI, SlotRecs& R, unsigned N) {
+	if (!LiveRecycling) return -1;
+	for (unsigned S = 0; S < N; ++S) {
+		// Cross-block hosts: the candidate's live blocks must be disjoint
+		// from every previously hosted cross-block value's live blocks.
+		if (R.Union[S].intersects(PI.Mask)) continue;
+		bool Ok = true;
+		for (const auto& KV : R.Env[S]) {
+			if (PI.BlockLocal) {
+				// Same-block ordering: the candidate's write point must be
+				// at or after the previous occupant's last read (operands
+				// are read before results are written within one
+				// instruction, so equality is safe). Hosts in OTHER blocks
+				// never interleave with a block-local value's single-block
+				// live window -- any order is safe.
+				if (KV.first == PI.Block && PI.DefIdx < KV.second) { Ok = false; break; }
+			} else {
+				// Cross-block candidate: a block-local host inside one of
+				// the candidate's live blocks could write within its live
+				// window (the live-in backward closure puts such blocks in
+				// the mask -- see computeLiveMasks step 4).
+				if (PI.Mask.hasBit(KV.first)) { Ok = false; break; }
+			}
+		}
+		if (!Ok) continue;
+		// Accept: record the host.
+		if (PI.BlockLocal) {
+			unsigned& It = R.Env[S][PI.Block];
+			if (It < PI.LastRead) It = PI.LastRead;
+		} else {
+			R.Union[S].unionWith(PI.Mask);
+		}
+		return (int)S;
+	}
+	return -1;
+}
+
+void BytecodeEmitter::computeLiveMasks(Function& F) {
+	if (!LiveRecycling) return;
+
+	SmallVector<BasicBlock*, 64> BlockList;
+	for (BasicBlock& BB : F) BlockList.push_back(&BB);
+
+	// 1. Instruction indexing + pool classification -- mirrors the
+	//    pre-assignment dispatch exactly (same skips, same representable
+	//    result types). Non-pool values (aggregates, fused-away superOp
+	//    operands, allocas, arguments) stay exclusive: the allocators
+	//    record AllLiveMask unions for them and never recycle.
+	DenseMap<Instruction*, unsigned> InstrIdx;
+	std::vector<SmallVector<unsigned, 8>> Defs(NumLiveBlocks);
+	std::vector<unsigned> DefBlockOf, DefIdxOf, LastReadOf;
+	PoolBank.clear();
+	ConstPool.clear();
+	auto classifyOperandConst = [&](Value* OV) -> bool {
+		// Mirror the slot accessors' type dispatch (vr/vr64/pr/fr) so every
+		// constant that emission would materialise gets a pool entry and a
+		// window mask. UndefValue concretises exactly like the accessors do
+		// (zero per type -- legal for undef, deterministic). ConstantExpr
+		// integers/floats fail gracefully at emission; skip them. Aggregate
+		// constants are rewritten away by normalizeAggregates before run().
+		Value* C = OV;
+		if (isa<UndefValue>(C)) {
+			Type* T = C->getType();
+			if (T->isIntegerTy()) {
+				unsigned BW = T->getIntegerBitWidth();
+				if (BW > 32 && BW != 64) return false;
+				C = ConstantInt::get(T, 0);
+			} else if (T->isPointerTy()) {
+				C = Constant::getNullValue(T);
+			} else if (T->isFloatTy() || T->isDoubleTy()) {
+				C = ConstantFP::get(T, 0.0);
+			} else return false;
+		}
+		if (PoolValueIdx.count(C)) return false;
+		unsigned Bank;
+		if (auto* CI = dyn_cast<ConstantInt>(C)) {
+			unsigned BW = CI->getType()->getIntegerBitWidth();
+			if (BW <= 32) Bank = kBankVR;
+			else if (BW == 64) Bank = kBankVR64;
+			else return false;
+		} else if (isa<ConstantFP>(C)) {
+			Bank = kBankFR;
+		} else if (isa<Constant>(C) && C->getType()->isPointerTy()) {
+			Bank = kBankPR;
+		} else return false;
+		PoolValueIdx[C] = (unsigned)PoolInfos.size();
+		PoolInfos.push_back(PoolInfo());
+		PoolInfos.back().ForceCross = true;   // entry-preload window: never
+											  // block-local (no instruction order)
+		PoolBank.push_back(Bank);
+		DefBlockOf.push_back(/*entry block idx*/ 0);
+		DefIdxOf.push_back(0);
+		LastReadOf.push_back(0);
+		ConstPool.push_back(C);
+		return true;
+	};
+	for (unsigned B = 0; B < NumLiveBlocks; ++B)
+		for (Instruction& I : *BlockList[B]) {
+			unsigned Idx = (unsigned)(InstrIdx.size());
+			InstrIdx[&I] = Idx;
+			if (isa<AllocaInst>(&I) || isa<UnreachableInst>(&I)) continue;
+			// Operand constants join the pool for EVERY walkable
+			// instruction -- emission materialises operands of void stores,
+			// branches and superOp-fused instructions too, so the scan must
+			// not sit behind those instructions' own pool dispatch.
+			for (Use& U : I.operands())
+				classifyOperandConst(U.get());
+			if (SuperOps && (SkippedMuls.count(&I) || SkippedShls.count(&I) ||
+							 SkippedCmps.count(&I) || SkippedAnds.count(&I))) continue;
+			Type* Ty = I.getType();
+			if (Ty->isVoidTy()) continue;
+			unsigned Bank = kBankNone;
+			if (Ty->isPointerTy()) Bank = kBankPR;
+			else if (Ty->isIntegerTy(64)) Bank = kBankVR64;
+			else if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 32) Bank = kBankVR;
+			else if (Ty->isFloatTy() || Ty->isDoubleTy()) Bank = kBankFR;
+			if (Bank == kBankNone) continue;   // pre-assignment fails these
+			PoolValueIdx[&I] = (unsigned)PoolInfos.size();
+			PoolInfos.push_back(PoolInfo());
+			PoolBank.push_back(Bank);
+			Defs[B].push_back((unsigned)PoolInfos.size() - 1);
+			DefBlockOf.push_back(B);
+			DefIdxOf.push_back(Idx);
+			LastReadOf.push_back(0);
+		}
+
+	// 2. Pin aggregate-return representations: the wrapper reads their preg
+	//    slot back AFTER the engine returns -- a read no in-body use reports.
+	//    Out of the pool => dedicated (never shared, never recycled into).
+	//    (normalizeAggregates mapped each aggregate ret operand -- the undef
+	//    placeholder -- to its representation in AggReprs; the representation
+	//    itself may be an instruction result, a constant global or an entry
+	//    alloca.)
+	if (AggReprsPtr)
+		for (BasicBlock* BB : BlockList)
+			for (Instruction& I : *BB) {
+				auto* RI = dyn_cast<ReturnInst>(&I);
+				if (!RI) continue;
+				Value* RV = RI->getReturnValue();
+				if (!RV) continue;
+				auto It = AggReprsPtr->find(RV);
+				if (It != AggReprsPtr->end()) PoolValueIdx.erase(It->second);
+			}
+
+	// 3. Per-block uses + last-read points of pool values (instructions and
+	//    constants alike). Indices are the function-wide InstrIdx from step
+	//    1 -- same-block ordering is what the envelope compares, and a
+	//    global index preserves it.
+	std::vector<SmallVector<unsigned, 8>> Uses(NumLiveBlocks);
+	for (unsigned B = 0; B < NumLiveBlocks; ++B) {
+		for (Instruction& I : *BlockList[B]) {
+			unsigned Idx = InstrIdx.lookup(&I);
+			for (Use& U : I.operands()) {
+				auto OIt = PoolValueIdx.find(U.get());
+				if (OIt == PoolValueIdx.end()) continue;
+				unsigned V = OIt->second;
+				Uses[B].push_back(V);
+				if (LastReadOf[V] < Idx) LastReadOf[V] = Idx;
+			}
+		}
+	}
+
+	// 4. KILL-corrected fixpoint: GEN(B) = uses(B) − defs(B);
+	//    liveIn(B) = GEN(B) ∪ (liveOut(B) − defs(B));
+	//    liveOut(B) = ∪ liveIn(succ(B)).
+	//    The defs subtraction is what keeps block-local values from
+	//    propagating backwards into their own def block's predecessors --
+	//    a value defined in B is never "live-in" to B, so its block mask
+	//    stays {B} and it becomes recyclable via the in-block envelope.
+	//    Constants are never defined in the body (entry-preloaded), so they
+	//    propagate through every block that can reach a use -- exactly the
+	//    window their slot must stay exclusive over.
+	//    Sets grow monotonically; the round cap is insurance -- on
+	//    non-convergence recycling is disabled for this function
+	//    (historical behavior, never a wrong slot).
+	std::vector<DenseSet<unsigned>> DefSets(NumLiveBlocks);
+	for (unsigned B = 0; B < NumLiveBlocks; ++B)
+		for (unsigned V : Defs[B]) DefSets[B].insert(V);
+	std::vector<DenseSet<unsigned>> LiveIn(NumLiveBlocks), LiveOut(NumLiveBlocks);
+	for (unsigned B = 0; B < NumLiveBlocks; ++B)
+		for (unsigned V : Uses[B])
+			if (!DefSets[B].count(V)) LiveIn[B].insert(V);
+	bool Changed = true;
+	unsigned Rounds = 0;
+	constexpr unsigned kMaxRounds = 4u * kMaxMaskBlocks + 16u;
+	while (Changed) {
+		Changed = false;
+		if (++Rounds > kMaxRounds) { LiveRecycling = false; return; }
+		for (int Bi = (int)NumLiveBlocks - 1; Bi >= 0; --Bi) {
+			unsigned B = (unsigned)Bi;
+			DenseSet<unsigned> NewOut;
+			for (auto SI = succ_begin(BlockList[B]), SE = succ_end(BlockList[B]);
+				 SI != SE; ++SI) {
+				auto SIt = LiveBlockIdx.find(*SI);
+				if (SIt == LiveBlockIdx.end()) continue;
+				for (unsigned V : LiveIn[SIt->second]) NewOut.insert(V);
+			}
+			DenseSet<unsigned> NewIn;
+			for (unsigned V : Uses[B])
+				if (!DefSets[B].count(V)) NewIn.insert(V);
+			for (unsigned V : NewOut)
+				if (!DefSets[B].count(V)) NewIn.insert(V);
+			if (NewIn != LiveIn[B] || NewOut != LiveOut[B]) {
+				LiveIn[B].swap(NewIn);
+				LiveOut[B].swap(NewOut);
+				Changed = true;
+			}
+		}
+	}
+
+	// 5. Invert to per-value masks: def block (the write point -- entry for
+	//    constants) + use blocks (the reads) + live-in blocks (intervals the
+	//    slot content must survive). Pinned entries keep a stale mask and are
+	//    unreachable through PoolValueIdx (exclusive).
+	for (unsigned B = 0; B < NumLiveBlocks; ++B) {
+		for (unsigned V : Uses[B]) PoolInfos[V].Mask.setBit(B);
+		for (unsigned V : LiveIn[B]) PoolInfos[V].Mask.setBit(B);
+	}
+	for (auto& KV : PoolValueIdx) {
+		unsigned P = KV.second;
+		PoolInfos[P].Mask.setBit(DefBlockOf[P]);
+		PoolInfos[P].DefIdx = DefIdxOf[P];
+		PoolInfos[P].LastRead = LastReadOf[P];
+		if (PoolInfos[P].ForceCross) continue;   // constants: Union path
+		unsigned B = PoolInfos[P].Mask.singleBit();
+		PoolInfos[P].BlockLocal = (B != LiveMask::kNoBlock);
+		if (PoolInfos[P].BlockLocal) PoolInfos[P].Block = B;
+	}
+
+	// 6. Per-bank overflow forecast: values already placed (args + entry
+	//    allocas -- NVR/NVR64/NPR/NFR at this point) plus the pool+const
+	//    demand. A bank that cannot fit dedicated-only gets its constants
+	//    PRE-ASSIGNED before the instruction pre-assignment (they would
+	//    otherwise materialise lazily into an exhausted bank, and their
+	//    entry-preload windows overlap every recycled slot).
+	unsigned DemandVR = 0, DemandVR64 = 0, DemandPR = 0, DemandFR = 0;
+	for (unsigned B : PoolBank) {
+		switch (B) {
+		case kBankVR: ++DemandVR; break;
+		case kBankVR64: ++DemandVR64; break;
+		case kBankPR: ++DemandPR; break;
+		case kBankFR: ++DemandFR; break;
+		default: break;
+		}
+	}
+	ConstPreVR   = (NVR   + DemandVR   > kSlotCap);
+	ConstPreVR64 = (NVR64 + DemandVR64 > kSlotCap);
+	ConstPrePR   = (NPR   + DemandPR   > kSlotCap);
+	ConstPreFR   = (NFR   + DemandFR   > kSlotCap);
+}
+
+// F11: pre-assign slots + preload-list entries for the constants of every
+// bank forecast to overflow (see computeLiveMasks step 6). Allocation order
+// is the operand-scan order -- deterministic. The lazy emission accessors
+// (vr/vr64/pr/fr) hit the populated maps and skip their own materialisation,
+// so no duplicate preload entries appear.
+void BytecodeEmitter::preAssignConstants() {
+	if (!LiveRecycling) return;
+	if (!ConstPreVR && !ConstPreVR64 && !ConstPrePR && !ConstPreFR) return;
+	for (Value* C : ConstPool) {
+		auto It = PoolValueIdx.find(C);
+		if (It == PoolValueIdx.end()) continue;   // pinned: exclusive path
+		unsigned P = It->second;
+		switch (PoolBank[P]) {
+		case kBankVR:
+			if (!ConstPreVR) break;
+			if (auto* CI = dyn_cast<ConstantInt>(C)) {
+				uint8_t S = newVR(C);
+				if (S != kInvalidSlot) ImmLoads.push_back({ S, CI });
+			}
+			break;
+		case kBankVR64:
+			if (!ConstPreVR64) break;
+			if (auto* CI = dyn_cast<ConstantInt>(C)) {
+				uint8_t S = newVR64(C);
+				if (S != kInvalidSlot) ImmLoads64.push_back({ S, CI });
+			}
+			break;
+		case kBankPR:
+			if (!ConstPrePR) break;
+			{
+				uint8_t S = newPR(C);
+				if (S != kInvalidSlot) PtrLoads.push_back({ S, C });
+			}
+			break;
+		case kBankFR:
+			if (!ConstPreFR) break;
+			if (auto* CF = dyn_cast<ConstantFP>(C)) {
+				uint8_t S = newFR(C);
+				if (S != kInvalidSlot) ImmLoadsF.push_back({ S, CF });
+			}
+			break;
+		default: break;
+		}
+	}
+}
 
 void BytecodeEmitter::emit(Instruction* I) {
 	if (isa<AllocaInst>(I) || isa<UnreachableInst>(I))
@@ -488,7 +916,18 @@ void BytecodeEmitter::emit(Instruction* I) {
 		Op == Instruction::Shl || Op == Instruction::LShr || Op == Instruction::AShr ||
 		Op == Instruction::SDiv || Op == Instruction::UDiv ||
 		Op == Instruction::SRem || Op == Instruction::URem) {
-		if (!(Ty->isIntegerTy(32) || Ty->isIntegerTy(64))) { markUnsupported(I); return; }
+		// Narrow logic ops (i1/i8/i16 and/or/xor) ride the i32 bank -- see
+		// isize(); canonicalisation makes them exact, results stay canonical.
+		const bool IsNarrowLogic =
+			(Op == Instruction::And || Op == Instruction::Or ||
+			 Op == Instruction::Xor) &&
+			Ty->isIntegerTy() &&
+			(Ty->getIntegerBitWidth() == 1 ||
+			 Ty->getIntegerBitWidth() == 8 ||
+			 Ty->getIntegerBitWidth() == 16);
+		if (!(Ty->isIntegerTy(32) || Ty->isIntegerTy(64) || IsNarrowLogic)) {
+			markUnsupported(I); return;
+		}
 		const bool Is64 = Ty->isIntegerTy(64);
 		static const unsigned OL[] = { Instruction::Add,Instruction::Sub,Instruction::Mul,
 			Instruction::And,Instruction::Or,Instruction::Xor,
@@ -638,6 +1077,15 @@ void BytecodeEmitter::emit(Instruction* I) {
 			return;
 
 		}
+		// Narrow compares (i1/i8/i16) ride the i32 bank -- see isize().
+		if (T0->isIntegerTy() && T1 == T0 && T0->getIntegerBitWidth() <= 16) {
+			bop(OP_ICMP);
+			b8(xorSalt(newVR(I)));
+			b8(xorSalt(vr(CI->getOperand(0))));
+			b8(xorSalt(vr(CI->getOperand(1))));
+			b8(encIcmpPred((uint8_t)CI->getPredicate()));
+			return;
+		}
 
 		markUnsupported(I);
 		return;
@@ -646,11 +1094,6 @@ void BytecodeEmitter::emit(Instruction* I) {
 
 	if (Op == Instruction::ZExt) {
 		unsigned W = I->getOperand(0)->getType()->getIntegerBitWidth();
-		if (Ty->isIntegerTy(32)) {
-			if (W != 1 && W != 8 && W != 16) { markUnsupported(I); return; }
-			CastKind K = (W == 1) ? CK_ZEXT1 : (W == 8) ? CK_ZEXT8 : CK_ZEXT16;
-			bop(OP_CAST); b8(xorSalt(newVR(I))); b8(xorSalt(vr(I->getOperand(0)))); b8(encCastKind((uint8_t)K)); return;
-		}
 		if (Ty->isIntegerTy(64)) {
 			Cast64Kind K =
 				(W == 1) ? C64_ZEXT1 :
@@ -659,6 +1102,16 @@ void BytecodeEmitter::emit(Instruction* I) {
 				(W == 32) ? C64_ZEXT32 : (Cast64Kind)0xFF;
 			if ((uint8_t)K == 0xFF) { markUnsupported(I); return; }
 			bop(OP_CAST64); b8(xorSalt(newVR64(I))); b8(xorSalt(vr(I->getOperand(0)))); b8(K); return;
+		}
+		if (Ty->isIntegerTy()) {
+			// i32 bank: dst width 8/16/32 (narrow dsts ride CK_ZEXT1/8 --
+			// see isize(); the AND masks make the result canonical).
+			unsigned DW = Ty->getIntegerBitWidth();
+			if (DW > 32 || DW <= W) { markUnsupported(I); return; }
+			CastKind K = (W == 1) ? CK_ZEXT1 : (W == 8) ? CK_ZEXT8 :
+				(W == 16) ? CK_ZEXT16 : (CastKind)0xFF;
+			if (K == (CastKind)0xFF) { markUnsupported(I); return; }
+			bop(OP_CAST); b8(xorSalt(newVR(I))); b8(xorSalt(vr(I->getOperand(0)))); b8(encCastKind((uint8_t)K)); return;
 		}
 		markUnsupported(I); return;
 	}
@@ -682,11 +1135,6 @@ void BytecodeEmitter::emit(Instruction* I) {
 	if (Op == Instruction::Trunc) {
 		unsigned W = Ty->getIntegerBitWidth();
 		Type* STy = I->getOperand(0)->getType();
-		if (STy->isIntegerTy(32)) {
-			if (W != 1 && W != 8 && W != 16) { markUnsupported(I); return; }
-			CastKind K = (W == 1) ? CK_TRUNC1 : (W == 8) ? CK_TRUNC8 : CK_TRUNC16;
-			bop(OP_CAST); b8(xorSalt(newVR(I))); b8(xorSalt(vr(I->getOperand(0)))); b8(encCastKind((uint8_t)K)); return;
-		}
 		if (STy->isIntegerTy(64)) {
 			Cast64Kind K =
 				(W == 1) ? C64_TRUNC1 :
@@ -695,6 +1143,17 @@ void BytecodeEmitter::emit(Instruction* I) {
 				(W == 32) ? C64_TRUNC32 : (Cast64Kind)0xFF;
 			if ((uint8_t)K == 0xFF) { markUnsupported(I); return; }
 			bop(OP_CAST64); b8(xorSalt(newVR(I))); b8(xorSalt(vr64(I->getOperand(0)))); b8(K); return;
+		}
+		if (STy->isIntegerTy()) {
+			// i32 bank: src width 8/16/32 (narrow srcs ride CK_TRUNC1/8 --
+			// the AND masks read only true low bits of the source vreg, so
+			// any upper-bit content is irrelevant -- see isize()).
+			unsigned SW = STy->getIntegerBitWidth();
+			if (SW > 32 || W >= SW) { markUnsupported(I); return; }
+			CastKind K = (W == 1) ? CK_TRUNC1 : (W == 8) ? CK_TRUNC8 :
+				(W == 16) ? CK_TRUNC16 : (CastKind)0xFF;
+			if (K == (CastKind)0xFF) { markUnsupported(I); return; }
+			bop(OP_CAST); b8(xorSalt(newVR(I))); b8(xorSalt(vr(I->getOperand(0)))); b8(encCastKind((uint8_t)K)); return;
 		}
 		markUnsupported(I); return;
 	}
@@ -802,7 +1261,12 @@ void BytecodeEmitter::emit(Instruction* I) {
 		bop(OP_PTRTOINT64); b8(xorSalt(newVR64(I))); b8(xorSalt(pr(I->getOperand(0)))); return;
 	}
 	if (Op == Instruction::IntToPtr && Ty->isPointerTy()) {
-		if (!I->getOperand(0)->getType()->isIntegerTy(32)) { markUnsupported(I); return; }
+		Type* STy = I->getOperand(0)->getType();
+		if (STy->isIntegerTy(64)) {
+			// 64-bit source (rustc fat-pointer rebuild): OP_INTTOPTR64.
+			bop(OP_INTTOPTR64); b8(xorSalt(newPR(I))); b8(xorSalt(vr64(I->getOperand(0)))); return;
+		}
+		if (!STy->isIntegerTy(32)) { markUnsupported(I); return; }
 		bop(OP_INTTOPTR); b8(xorSalt(newPR(I))); b8(xorSalt(vr(I->getOperand(0)))); return;
 	}
 	if (Op == Instruction::Load && Ty->isIntegerTy(8)) {
@@ -924,21 +1388,26 @@ void BytecodeEmitter::emit(Instruction* I) {
 
 
 		if (auto* F = CI->getCalledFunction())
+			// Mirror isize(): intrinsic addresses are illegal in the callee
+			// table; Tier F wrappers handle the whitelisted set upstream.
 			if (F->isIntrinsic()) { markUnsupported(I); return; }
 
-		// ── Vararg-call guard (repo merge fix) ──────────────────────────────
-		// The VM call handler mis-marshals variadic call sites: arguments are
-		// corrupted (utils rt_vm_v7_call_vararg fails its runtime comparison on
-		// AArch64 against PRISTINE upstream: base R=0, obfuscated R=garbage),
-		// and printf-style calls inside virtualized functions can silently
-		// produce wrong output or crash. The marshalling logic is
-		// target-independent IR construction, so functions containing variadic
-		// calls are left native (correct, just not virtualized) on every
-		// target until the handler is fixed upstream. Non-variadic calls are
-		// unaffected (verified working, e.g. a virtualized function calling a
-		// plain helper).
+		// ── Variadic-call backstop (repo merge fix, narrowed by item-4) ─────
+		// Direct variadic call sites never reach here any more: VMImpl's
+		// trampolineVarargCalls() (VMPass_AggNorm.cpp) rewrites them to
+		// module-cached @__obf_vm_vtramp_ trampolines before emission, so the
+		// engine marshals a plain non-variadic call and the trampoline's
+		// direct call lets the backend apply the target's vararg convention
+		// (the old guard existed because the engine's uniform all-fixed
+		// marshalling miscompiled variadic sites on AArch64-Darwin: the callee
+		// read an unsaved vararg area -- see the mechanism comment there).
+		// What can still arrive here is a variadic-TYPE call with no
+		// resolvable callee (a genuine indirect call through a loaded
+		// pointer): those safe-skip -- correct, just not virtualised. The
+		// guard stays as the backstop for that shape and against regressions
+		// in the forwarding pass.
 		if (CI->getFunctionType() && CI->getFunctionType()->isVarArg()) {
-			markUnsupported(I, "variadic call (VM call-marshalling bug)");
+			markUnsupported(I, "variadic indirect call (no callee to trampoline)");
 			return;
 		}
 
@@ -951,6 +1420,19 @@ void BytecodeEmitter::emit(Instruction* I) {
 		Value* Fn = CI->getCalledFunction()
 			? static_cast<Value*>(CI->getCalledFunction())
 			: CI->getCalledOperand();
+		// The callee table is a ConstantArray of function pointers, and
+		// buildCalleeGlobal() casts every entry to Constant* (VMPass_Crypto.cpp).
+		// A genuine indirect call -- target loaded from memory, as in Rust's
+		// thread_local accessor or a closure dispatch -- has no such constant, so
+		// that cast is undefined behaviour: it crashes the pass instead of
+		// safe-skipping the function, violating the safe-skip contract
+		// (docs/VM_RUST_PLAN.md). Reject it here with a recorded reason; the
+		// function stays native. amice rejects the same shape ("non-call address
+		// uses"), so this matches the reference design rather than extending it.
+		if (!isa<Constant>(Fn)) {
+			markUnsupported(I, "indirect call (callee table holds Constants only)");
+			return;
+		}
 		// build a concrete FunctionType from the actual call args so that
 		// SrcFTy->getNumParams() covers all args (fixed + vararg) at dispatch.
 		// CI->getFunctionType() only has the fixed params (e.g. i32(i8*, ...)).
@@ -974,7 +1456,10 @@ void BytecodeEmitter::emit(Instruction* I) {
 		if (Ty->isVoidTy()) {
 			bop(OP_CALL_VOID);
 		}
-		else if (Ty->isIntegerTy(32)) {
+		else if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 32) {
+			// i1/i8/i16/i32 returns all ride OP_CALL_INT into an i32 vreg
+			// slot; the engine case builder zexts narrow returns (see
+			// buildCall2 / ensureCallFTyCases).
 			bop(OP_CALL_INT);   b8(xorSalt(newVR(I)));
 		}
 		else if (Ty->isPointerTy()) {
@@ -1045,6 +1530,13 @@ void BytecodeEmitter::emit(Instruction* I) {
 		if (RV->getType()->isPointerTy()) { bop(OP_RET_PTR); b8(xorSalt(pr(RV)));   return; }
 		if (RV->getType()->isIntegerTy(64)) { bop(OP_RET_INT); b8(xorSalt(vr64(RV))); return; }
 		if (RV->getType()->isFloatTy() || RV->getType()->isDoubleTy()) { bop(OP_RET_F);   b8(xorSalt(fr(RV)));   return; }
+		if (isVecAggType(RV->getType())) {
+			Value* Repr = AggReprsPtr ? (*AggReprsPtr)[RV] : nullptr;
+			if (!Repr) { markUnsupported(I); return; }
+			AggRetPreg = pr(Repr);
+			bop(OP_RET_VOID);
+			return;
+		}
 		bop(OP_RET_INT); b8(xorSalt(vr(RV)));
 
 		return;
@@ -1074,6 +1566,15 @@ bool BytecodeEmitter::run(Function& F, uint8_t S, const DataLayout& D) {
 	CalleeTab.clear();
 	CalleeFTyTab.clear();
 	PHIAllocas.clear();
+	// NOTE: AggArgAllocas is NOT cleared here -- VMImpl::normalizeAggregates()
+	// fills it BEFORE run() (one descriptor per aggregate parameter: the
+	// representation alloca created at the entry + the Argument it stands in
+	// for), and E is a fresh per-function member, so the vector is empty at
+	// VMImpl::run() start by construction. Clearing here would wipe those
+	// descriptors and the wrapper's aggregate-argument preload would silently
+	// do nothing (virtualised bodies then read uninitialised stack memory for
+	// every aggregate parameter).
+	AggRetPreg = -1;
 	ImmLoads.clear();
 	ImmLoads64.clear();
 	PtrLoads.clear();
@@ -1100,6 +1601,11 @@ bool BytecodeEmitter::run(Function& F, uint8_t S, const DataLayout& D) {
 	Salt = S;
 	DL = &D;
 
+	// F11: liveness-recycling groundwork -- block indexing + the all-blocks
+	// mask for exclusive values. Runs before ANY slot allocation so arguments
+	// and entry allocas record their exclusive unions; the pool masks follow
+	// after the superOps scan, just before pre-assignment.
+	initLiveBlocks(F);
 
 	// (+i64 regfile plumbing): allow pointers, <=32-bit ints (i32 vregs), and i64 ints (i64 vregs).
 	for (Argument& A : F.args()) {
@@ -1110,6 +1616,11 @@ bool BytecodeEmitter::run(Function& F, uint8_t S, const DataLayout& D) {
 			if (BW <= 32 || BW == 64) continue;
 		}
 		if (AT->isFloatTy() || AT->isDoubleTy()) continue;
+		// Aggregate parameters (rustc passes structs/arrays/fat pointers by
+		// value): leaf support was validated by VMImpl::normalizeAggregates()
+		// before run(); here they get a preg slot like pointers -- the wrapper
+		// materialises the alloca + store (AggArgAllocas descs).
+		if (isVecAggType(AT)) continue;
 		markUnsupportedValue(&A);
 	}
 
@@ -1123,6 +1634,13 @@ bool BytecodeEmitter::run(Function& F, uint8_t S, const DataLayout& D) {
 		else if (AT->isIntegerTy(64)) newVR64(&A);
 		else if (AT->isIntegerTy()) newVR(&A);
 		else if (AT->isFloatTy() || AT->isDoubleTy()) newFR(&A);
+		else if (isVecAggType(AT)) {
+			// Representation handled by VMImpl::normalizeAggregates(): a
+			// body-side entry alloca (which Pass 1's entry scan gives a preg
+			// slot and the wrapper re-creates) plus an AggArgDesc recorded
+			// there. The argument value itself needs no register-file slot.
+			continue;
+		}
 		else { markUnsupportedValue(&A); }
 	}
 
@@ -1158,6 +1676,17 @@ bool BytecodeEmitter::run(Function& F, uint8_t S, const DataLayout& D) {
 	// pre-assignment loop below can skip handing a fused-away mul its own
 	// (unused) slot.
 	if (SuperOps) scanSuperOps(F);
+
+	// F11: pool classification + liveness masks -- after the superOps scan
+	// (fused-away values are not pool) and before pre-assignment (pool slot
+	// allocations see their masks).
+	computeLiveMasks(F);
+
+	// F11: banks forecast to overflow get their constants pre-assigned first
+	// (lazy materialisation would arrive at an exhausted bank; a constant's
+	// entry-preload window overlaps every recycled slot otherwise). No-op for
+	// banks that fit -- historical lazy order preserved byte-identically.
+	preAssignConstants();
 
 	// Pre-assign slots for *all* instruction results (except allocas/unreachable).
 	// This removes any reliance on basic-block iteration order for vr()/pr() lookups,

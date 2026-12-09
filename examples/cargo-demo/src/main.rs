@@ -7,6 +7,7 @@
 
 /// Cheap mixing function; gives the validator a non-obvious key schedule.
 fn mix(x: u32, round: u32) -> u32 {
+    eprintln!("[TRACE] mix enter");
     let mut h = x.wrapping_mul(0x9E37_79B9) ^ round.wrapping_mul(0x85EB_CA6B);
     h = h.rotate_left(13).wrapping_add(h.rotate_right(7));
     h ^ (h >> 16)
@@ -14,6 +15,7 @@ fn mix(x: u32, round: u32) -> u32 {
 
 /// Fold a key string down to a 32-bit checksum.
 fn checksum(key: &str) -> u32 {
+    eprintln!("[TRACE] checksum enter");
     let mut acc: u32 = 0xCAFEBABE;
     for (i, b) in key.bytes().enumerate() {
         acc = mix(acc ^ (b as u32), i as u32);
@@ -29,6 +31,7 @@ fn checksum(key: &str) -> u32 {
 
 /// The "real" validation, expressed as a flat chain of cases.
 fn validate(key: &str) -> bool {
+    eprintln!("[TRACE] validate enter");
     if key.is_empty() || key.len() > 64 {
         return false;
     }
@@ -60,7 +63,9 @@ fn main() {
 
     let mut ok_count = 0usize;
     for k in &keys {
+        eprintln!("[TRACE] before validate {:?}", k);
         let good = validate(k);
+        eprintln!("[TRACE] after validate {:?}", k);
         if good {
             ok_count += 1;
         }

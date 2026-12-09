@@ -730,9 +730,28 @@ void VMImpl::ensureCallFTyCases() {
 				}
 			}
 
-			auto* CallFTy = FunctionType::get(RetTy, ATys, isVA);
-			auto* CI = CB.CreateCall(CallFTy, CSW.Callee, CA,
+			// Narrow integer returns: exact-width call type + zext into the
+			// i32 PHI (mirrors buildCall2's case builder).
+			Type* CaseRTy = RetTy;
+			if (!IsVoid && RetTy == I32Ty) {
+				Type* CRT = SrcFTy->getReturnType();
+				if (CRT->isIntegerTy()) {
+					unsigned BW = CRT->getIntegerBitWidth();
+					if (BW > 0 && BW < 32)
+						CaseRTy = (BW <= 8) ? (Type*)I8Ty : (Type*)I16Ty;
+				}
+			}
+			auto* CallFTy = FunctionType::get(CaseRTy, ATys, isVA);
+			Value* CI = CB.CreateCall(CallFTy, CSW.Callee, CA,
 				IsVoid ? "" : "vm.cl.rv");
+			if (!IsVoid && CaseRTy != RetTy)
+				CI = CB.CreateZExt(CI, RetTy, "vm.cl.rv.ext");
+			// i1 returns: canonicalise to 0/1 in the vreg (see buildCall2).
+			if (!IsVoid && RetTy == I32Ty) {
+				Type* CRT = SrcFTy->getReturnType();
+				if (CRT->isIntegerTy() && CRT->getIntegerBitWidth() == 1)
+					CI = CB.CreateAnd(CI, CB.getInt32(1), "vm.cl.rv.m1");
+			}
 			if (!IsVoid && CSW.RetPHI)
 				CSW.RetPHI->addIncoming(CI, CB.GetInsertBlock());
 			CB.CreateBr(CSW.MergeBB);

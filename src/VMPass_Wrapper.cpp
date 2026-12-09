@@ -101,6 +101,19 @@ void VMImpl::buildVMEntry()
 	for (unsigned I = 0, N = (unsigned)E.PHIAllocas.size(); I != N; ++I)
 		stPR(B, B.getInt32(E.PHIAllocas[I].Slot), Reallocas[I]);
 
+	// Aggregate argument stores: AggNorm gave each aggregate parameter a
+	// body-side representation alloca (Pass 1's entry scan assigned it a preg
+	// slot; the Reallocas loop above re-created an empty alloca for it).
+	// Overwrite that slot with an alloca holding the incoming argument --
+	// the body reaches fields through GEP+leaf load/store off it.
+	for (const auto& D : E.AggArgAllocas) {
+		auto It = E.PR.find(D.BodyAlloca);
+		if (It == E.PR.end()) continue;
+		AllocaInst* AA = B.CreateAlloca(D.AllocTy, nullptr, D.Name + ".store");
+		B.CreateStore(D.Arg, AA);
+		stPR(B, B.getInt32(It->second), AA);
+	}
+
 	// Integer constants -> vregs
 	for (auto& [S, CI] : E.ImmLoads) {
 		Value* V = (CI->getType() == I32Ty)
@@ -491,6 +504,22 @@ void VMImpl::buildWrapper() {
 		for (unsigned idx : CatOrd) Cats[idx]();
 	}
 
+	// Aggregate argument stores -- runs AFTER the (shuffled) preload dispatch so
+	// it always wins the preg slot: AggNorm gave each aggregate parameter a
+	// body-side representation alloca (Pass 1's entry scan assigned it a preg
+	// slot; emitAllocaArgs above re-created an EMPTY alloca for it). Overwrite
+	// that slot with an alloca holding the incoming argument -- the bytecode
+	// reaches fields through GEP+leaf load/store off the preg slot. Without
+	// this the virtualised body would read uninitialised stack memory for
+	// every aggregate parameter. (buildVMEntry carries the same loop for the
+	// local-engine path; buildWrapper is the live shared-engine path.)
+	for (const auto& D : E.AggArgAllocas) {
+		auto It = E.PR.find(D.BodyAlloca);
+		if (It == E.PR.end()) continue;
+		AllocaInst* AA = B.CreateAlloca(D.AllocTy, nullptr, D.Name + ".store");
+		B.CreateStore(D.Arg, AA);
+		B.CreateStore(AA, B.CreateGEP(PtrTy, WPregs, B.getInt32(It->second)));
+	}
 
 	// Lazy AES fetch: build the per-call context (unmasked round key + nonce +
 	// keystream-block cache) that the shared engine's loadBC/loadBCDyn use.
@@ -621,6 +650,15 @@ void VMImpl::buildWrapper() {
 	Type* RT = F.getReturnType();
 	if (RT->isVoidTy()) {
 		B.CreateRetVoid();
+	}
+	else if (AggRetPregSlot >= 0) {
+		// Aggregate return: the bytecode wrote the leaves into the
+		// representation alloca (re-created by the wrapper from the
+		// PhiAllocaDesc list); load it back through its preg slot.
+		Value* RP = B.CreateLoad(PtrTy,
+			B.CreateGEP(PtrTy, WPregs, B.getInt32(AggRetPregSlot)), "vm.ret.aggp");
+		Value* V = B.CreateLoad(RT, RP, "vm.ret.agg");
+		B.CreateRet(V);
 	}
 	else if (WrapRetSlot >= 0) {
 		Value* SlotIdx = B.getInt32(WrapRetSlot);

@@ -1,0 +1,56 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+
+// i1 / pointer-icmp / narrow-cast coverage for the vm pass (Phase 0 items
+// F8/F9 of docs/VM_RUST_PLAN.md): i1 logic ops riding the i32 vreg file,
+// br/select on i1, ptr compares desugared to ptrtoint+icmp (Tier H),
+// zext i1->i8 / trunc i8->i1 narrow casts, sext/zext i8/i16 chains, and an
+// i1-returning function (narrow call-return marshalling).
+
+__attribute__((noinline))
+bool parity_bit(uint64_t n);
+
+__attribute__((noinline, annotate("{annotation}")))
+uint64_t obf_target(uint64_t n, void* p, void* q) {{
+    bool a = (n & 1) != 0;
+    bool b = (n >> 7) != 0;
+    uint64_t h = 0;
+    // i1 logic (xor i1 %b, true for !b; and/or via short-circuit shapes)
+    h += (a && !b) ? 1 : 0;
+    h += (a || b) ? 2 : 0;
+    h += (a & b) ? 3 : 0;
+    // pointer compares (Tier H: eq/ne stay ptr icmp; relational desugars)
+    h += (p == q) ? 4 : 0;
+    h += (p != 0) ? 8 : 0;
+    h += (p < q) ? 16 : 0;
+    // narrow casts: zext i1 -> i8, then trunc-style i8 != 0 -> i1
+    uint8_t u = (uint8_t)a;
+    h += u;
+    bool c = (u != 0);
+    h += c ? 32 : 0;
+    // sext i8 -> i64 and narrow bitwise/zext chains
+    int8_t s8 = (int8_t)(n >> 24);
+    h += (uint64_t)(int64_t)s8;
+    uint16_t w = (uint16_t)n;
+    h += (uint64_t)(w & 0x55);
+    h += (uint64_t)(w ^ 0xAA);
+    h += (uint64_t)(w | 1);
+    // i1 return through a narrow call (OP_CALL_INT zext path)
+    h += parity_bit(h) ? 64 : 0;
+    return h;
+}}
+
+__attribute__((noinline, annotate("{annotation}")))
+bool parity_bit(uint64_t n) {{
+    return (n & 1) == 0;
+}}
+
+int main(int argc, char** argv) {{
+    uint64_t n = (argc > 1) ? strtoull(argv[1], 0, 0) : 0xABCDu;
+    int buf[4] = {{ 1, 2, 3, 4 }};
+    uint64_t r = obf_target(n, (void*)buf, (void*)(buf + 2));
+    printf("R=%llu\n", (unsigned long long)r);
+    return (int)(r & 0xFFu);
+}}

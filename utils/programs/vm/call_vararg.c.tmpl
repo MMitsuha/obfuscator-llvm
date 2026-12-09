@@ -13,11 +13,26 @@ uint32_t vadd(int n, ...) {{
     return sum;
 }}
 
+// FP vararg shape: the double arguments travel through the variadic trampoline
+// as f64-marshalled engine args (FregVals), and the (int)s conversion happens
+// inside this native callee (va_start keeps it unvirtualised), so the
+// differential comparison needs no in-VM float range assumptions.
+static __attribute__((noinline))
+int vsumd(int n, ...) {{
+    va_list ap;
+    va_start(ap, n);
+    double s = 0.0;
+    for (int i = 0; i < n; i++) s += va_arg(ap, double);
+    va_end(ap);
+    return (int)s;
+}}
+
 __attribute__((noinline, annotate("{annotation}")))
 uint32_t obf_target(uint32_t x, uint32_t y) {{
     uint32_t a = vadd(3, (int)x, (int)y, (int)(x ^ y));
     uint32_t b = vadd(2, (int)(x + y), (int)(x * y & 0xFFFF));
-    return a ^ b ^ (x << 1) ^ (y >> 1);
+    int d = vsumd(2, (double)x, (double)(y * 3));
+    return a ^ b ^ (x << 1) ^ (y >> 1) ^ (uint32_t)d;
 }}
 
 int main(int argc, char** argv) {{

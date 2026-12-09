@@ -1,0 +1,72 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Rust-shape aggregate + intrinsic coverage for the vm pass (Phase 0/1 of
+// docs/VM_RUST_PLAN.md): aggregate params/returns, struct-returning calls
+// (sret trampolines), aggregate array stores, rotate/count intrinsics
+// (fshl/fshr/ctpop/ctlz/cttz), with.overflow add/sub/mul, chunked
+// memset/memcpy, and multi-return consolidation (early returns).
+
+typedef struct {{ uint64_t a; uint32_t b; uint8_t c; }} Pair;
+
+__attribute__((noinline))
+static Pair mkpair(uint64_t x, uint32_t y) {{
+    Pair p;
+    p.a = x * 2;
+    p.b = y + 1;
+    p.c = (uint8_t)(x & 0xFF);
+    return p;
+}}
+
+__attribute__((noinline, annotate("{annotation}")))
+uint64_t obf_target(Pair s, uint64_t n) {{
+    // aggregate param field access (clang -O0 lowers Pair to [2 x i64])
+    uint64_t h = s.a ^ ((uint64_t)s.b * 3);
+    h ^= s.c;
+    // struct-returning call -> aggregate store -> leaf copies
+    Pair q = mkpair(h, (uint32_t)n);
+    h += q.a + q.b + q.c;
+    // aggregate array store/load
+    Pair arr[2];
+    arr[0] = q;
+    arr[1] = s;
+    h ^= arr[0].a + arr[1].b;
+    // rotates: llvm.fshl / llvm.fshr (Tier E expansion)
+    h = __builtin_rotateleft64(h, (uint32_t)(n & 63));
+    h = __builtin_rotateright64(h, (uint32_t)((n >> 3) & 63));
+    // counts: llvm.ctpop / ctlz / cttz (Tier F intrinsic wrappers)
+    h += __builtin_popcountll(h);
+    h += __builtin_clzll((h & 0xFFFFFFFFULL) | 1);
+    h += __builtin_ctzll(h | 1);
+    // overflow: Tier G (add/sub) + trampoline (mul {{i32,i1}} return)
+    int32_t r;
+    uint64_t o = 0;
+    if (__builtin_add_overflow((int32_t)h, (int32_t)(h >> 32), &r))
+        o += (uint64_t)(uint32_t)r + 7;
+    if (__builtin_sub_overflow((int32_t)(h >> 16), 5, &r))
+        o += (uint64_t)(uint32_t)r + 11;
+    if (__builtin_mul_overflow((int32_t)(h & 0xFFFF), 3, &r))
+        o += (uint64_t)(uint32_t)r + 13;
+    // chunked memset/memcpy (Tier B size expansion)
+    uint8_t buf[16];
+    memset(buf, 0xAB, sizeof buf);
+    memcpy(buf + 2, &q, sizeof q);
+    h ^= buf[0] + buf[9] + buf[15];
+    // multi-return sites: early returns (consolidateReturnBlocks)
+    if (h > (1ULL << 40)) return h ^ o;
+    if (n & 1) return h + o + 1;
+    return h - o;
+}}
+
+int main(int argc, char** argv) {{
+    uint64_t n = (argc > 1) ? strtoull(argv[1], 0, 0) : 0x123456789ULL;
+    Pair s;
+    s.a = n * 3;
+    s.b = (uint32_t)n;
+    s.c = (uint8_t)n;
+    uint64_t r = obf_target(s, n);
+    printf("R=%llu\n", (unsigned long long)r);
+    return (int)(r & 0xFFu);
+}}

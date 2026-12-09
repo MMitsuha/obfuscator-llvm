@@ -142,6 +142,7 @@ set(OBF_SOURCES
   src/VMPass_Harden.cpp
   src/VMPass_Nested.cpp
   src/VMPass_Wrapper.cpp
+  src/VMPass_AggNorm.cpp
   src/VMPass_Decoys.cpp
   src/EHUtils.cpp
   src/TargetCompat.cpp

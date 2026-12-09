@@ -1,0 +1,114 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+// Calling-convention attribute coverage for the vm pass.
+//
+// The engine marshals every call through a runtime-loaded callee pointer with
+// a uniform, ATTRIBUTE-FREE parameter list (VMPass_Handlers.cpp buildCall2:
+// non-float parameters are all declared PtrTy and the synthesized CallInst
+// carries no AttributeList). Parameter attributes are therefore invisible to
+// the backend -- and on AArch64 `sret` is not cosmetic: it decides that the
+// result-buffer pointer arrives in x8 instead of x0. Dropping it shifts every
+// argument by one register, so the callee writes its aggregate to whatever x8
+// happens to hold and reads its first parameter from the caller's result
+// pointer. Silently wrong output, no verifier complaint.
+//
+// rustc emits that shape constantly (any function returning an aggregate past
+// the register-return threshold), and so does clang at -O0 for structs larger
+// than 16 bytes. The sibling vm.aggr case deliberately uses a 16-byte struct,
+// which the ABI returns in x0/x1 with no sret attribute -- which is exactly
+// why the suite never caught this. Everything here is >16 bytes.
+//
+// VMImpl::trampolineCCAttrCalls() forwards each such call site through a
+// module-cached trampoline (__obf_vm_cc_*) whose own body calls the callee as
+// a direct Function*, where the backend reads the declaration's attributes.
+
+typedef struct {{ uint64_t a; uint64_t b; uint64_t c; }} Big24;   // 24 B -> sret
+typedef struct {{ uint64_t x; double   d; uint32_t t; }} Mixed;  // 24 B -> sret
+typedef struct {{ uint64_t p; uint64_t q; uint64_t r; uint64_t s; }} Big32; // 32 B
+
+__attribute__((noinline))
+static Big24 mkbig(uint64_t v) {{
+    Big24 r;
+    r.a = v * 2;
+    r.b = v * 3 + 1;
+    r.c = v ^ 0x9E3779B97F4A7C15ULL;
+    return r;
+}}
+
+// Same payload through an explicit out-parameter: no sret attribute, so the
+// engine's marshalling is already correct here. Paired with mkbig below, a
+// divergence between the two results isolates the attribute loss.
+__attribute__((noinline))
+static void mkbig_into(Big24* out, uint64_t v) {{
+    out->a = v * 2;
+    out->b = v * 3 + 1;
+    out->c = v ^ 0x9E3779B97F4A7C15ULL;
+}}
+
+__attribute__((noinline))
+static Mixed mkmix(uint64_t v) {{
+    Mixed m;
+    m.x = v + 7;
+    m.d = (double)v / 4.0;
+    m.t = (uint32_t)(v & 0xFFFF);
+    return m;
+}}
+
+__attribute__((noinline))
+static Big32 mkwide(uint64_t v) {{
+    Big32 w;
+    w.p = v; w.q = v * 5; w.r = v * v; w.s = v ^ (v >> 3);
+    return w;
+}}
+
+__attribute__((noinline, annotate("{annotation}")))
+uint64_t obf_target(uint64_t n) {{
+    uint64_t h = 0;
+
+    // (1) aggregate-returning call: sret trampoline, then leaf reads
+    Big24 q = mkbig(n);
+    h += q.a ^ q.b;
+    h = h * 3 + q.c;
+
+    // (2) the same payload by out-parameter -- must agree with (1)
+    Big24 o;
+    mkbig_into(&o, n);
+    h ^= (o.a == q.a ? o.b : o.c);
+
+    // (3) aggregate PARAMETER by value (sret-shaped on the caller side too)
+    Big24 arg = mkbig(n ^ 0xAA);
+    h += arg.a + arg.b + arg.c;
+
+    // (4) mixed integer/floating-point leaves inside a >16 B aggregate
+    Mixed m = mkmix(n);
+    h += m.x;
+    h ^= (uint64_t)(m.d * 2.0);
+    h += m.t;
+
+    // (5) 32-byte aggregate: four leaf fields, exercises leaf offsets past
+    //     the first 16 bytes
+    Big32 w = mkwide(n);
+    h = h * 5 + w.p + w.q;
+    h ^= w.r + w.s;
+
+    // (6) nested: store one aggregate into another's field via leaf copies
+    Big24 nest;
+    nest.a = h;
+    nest.b = q.a;
+    nest.c = w.s;
+    h += nest.a + nest.b + nest.c;
+
+    // (7) early returns -- return consolidation plus sret in the same function
+    if (h > (1ULL << 44)) return h ^ 0x1234;
+    if (n & 1) return h + 1;
+    return h - 1;
+}}
+
+int main(int argc, char** argv) {{
+    uint64_t n = (argc > 1) ? strtoull(argv[1], 0, 0) : 0x123456789ULL;
+    uint64_t r = obf_target(n);
+    printf("R=%llu\n", (unsigned long long)r);
+    return (int)(r & 0xFFu);
+}}

@@ -51,6 +51,7 @@ configuration reference, interaction with other passes, debugging, and known lim
   - [Presets](#presets)
 - [Interaction with other passes](#interaction-with-other-passes)
 - [Eligibility and skip reasons](#eligibility-and-skip-reasons)
+- [Aggregate support on Rust-fronted IR](#aggregate-support-on-rust-fronted-ir)
 - [Performance considerations](#performance-considerations)
 - [Debugging virtualised functions](#debugging-virtualised-functions)
   - [Using the obfuscation report](#using-the-obfuscation-report)
@@ -349,18 +350,31 @@ assignment; f32 destinations are narrowed on store or return.
 <details>
 <summary><b>📞 Call opcodes</b></summary>
 
-All call opcodes share the same extended encoding (Step 02 format):
+All call opcodes share the same encoding (the former `flags`/`argtypes` bytes
+were removed — per-call-site type info now lives in the `GVFTyIndices`
+registry):
 
 ```
-opc  [dst_reg:u8]  fn:u8  nargs:u8  flags:u8  argtypes:u16le  [arg:u8 × nargs]
+opc  [dst_reg:u8 — non-void only]  fn:u8  nargs:u8  [arg:u8 × nargs]
 ```
 
-- `fn` — index into the per-function callee table.
-- `nargs` — number of arguments (max 8).
-- `flags` — `CF_VARARG (0x01)` if the callee is variadic; otherwise `CF_NONE (0x00)`.
-- `argtypes` — 2 bits per argument (packed little-endian): `CAT_VREG=0`, `CAT_PREG=1`,
-  `CAT_VREG64=2`, `CAT_FREG=3`.
-- Each `arg:u8` — register slot index in the corresponding register file.
+- `fn` — index into the per-function callee table (`GVCallees`).
+- `nargs` — number of arguments (max 16, `MaxArgs`).
+- Each `arg:u8` — register slot holding the argument; which register file it
+  indexes (preg/vreg/vreg64/freg) is selected at dispatch time from the
+  callee's registered `FunctionType`.
+- `GVFTyIndices` — parallel `[C x i16]` table: callee slot → index into the
+  engine's shared unique-`FunctionType` registry; the CALL handler switches
+  on it to build the concrete call (cap: 65536 distinct signatures per
+  engine, beyond which the function safe-skips —
+  `call-signature registry overflow`).
+- **Variadic call sites never reach the bytecode as variadic**: they are
+  rewritten to module-cached `@__obf_vm_vtramp_<callee>[.N]` trampolines
+  before emission (`VMImpl::trampolineVarargCalls`), so the engine always
+  marshals a plain non-variadic call and the trampoline's direct call lets
+  the backend apply the target's vararg convention. A variadic *indirect*
+  call (no resolvable callee) safe-skips the function with
+  `variadic indirect call (no callee to trampoline)`.
 
 | Logical opcode | Value | Return |
 |---|---|---|
@@ -818,6 +832,7 @@ A `preset=<light|medium|high|max>` bundle (below) is the easy way in; the indivi
 | `enginePoolSize` | 1 | 1–∞ | Build N distinct engines and spread functions across them. |
 | `metamorphicEngines` | 0 | 0/1 | Per-clone MBA rewrite so pool engines have distinct bodies. Requires a pool or `perFnEngine`. |
 | `perFnEngine` | 0 | 0/1 | Give this function its own dedicated engine. |
+| `aggregates` | 1 | 0/1 | Phase-1 aggregate scalarisation (leaf-slot binding for struct/array/fixed-vector values, sret trampolines, aggregate return/param handling, the `sret`/`byval` ABI trampolines, and the item-2 lane-wise vector-instruction desugars). `0` restores the pre-Phase-1 contract: any function touching an aggregate SSA value safe-skips and stays native. See [Aggregate support on Rust-fronted IR](#aggregate-support-on-rust-fronted-ir). |
 | `antiDebug` | 1 | 0/1 | RDTSC anti-debug timing gates (requires `hardened=1`). |
 | `bindAntiDebug` | 0 | 0/1 | Fold anti-debug detection into the AES key mask (requires `hardened`+`antiDebug`). |
 | `adDispatchThreshold` | 5000 | — | RDTSC cycle delta for dispatch-level gate. |
@@ -926,8 +941,113 @@ Common skip reasons:
 | `too few blocks(N<M)` | Block count < `minBlocks` | Lower `minBlocks` or add more code to the function. |
 | `too many blocks(N>M)` | Block count > `maxBlocks` | Raise `maxBlocks` or split the function. |
 | `unsupported instruction: …` | BytecodeEmitter encountered an unsupported LLVM instruction | See the emitter unsupported-instruction list; file a bug or split the function. |
+| `indirect call (callee table holds Constants only)` | Function calls through a loaded/computed function pointer | The callee table is a `ConstantArray` of function pointers, so an indirect target has no constant to register. Left native — correct, just not virtualised. |
+| `aggregate return unsupported in per-function engine mode` | Virtualised function returns an aggregate and `perFnEngine=1` | `OP_RET_VOID` is baked against the founding function's return type, so shared-engine mode only. Use `perFnEngine=0` (the default). |
+| `non-constant struct GEP index` / `unsupported aggregate leaf type` / `unsupported aggregate value kind` / `indirect aggregate-return call` / `vararg aggregate-return call` / `volatile/atomic aggregate load` / `aggregate call result escapes to a non-rewritten user` / `insertvalue/extractvalue path out of range` | Phase-1 aggregate pre-validation (`checkAggReprs`) could not represent the shape — the function is left byte-identical and native (safe-skip contract) | Set `aggregates=0` to leave all aggregate-touching functions native, or restructure the aggregate access. See [Aggregate support on Rust-fronted IR](#aggregate-support-on-rust-fronted-ir). |
+| `variadic indirect call (no callee to trampoline)` | Variadic-type call through a loaded pointer | Direct variadic call sites are forwarded through `__obf_vm_vtramp_` trampolines; a genuine indirect variadic call has no callee to forward to. Left native — correct, just not virtualised. |
+| `non-constant insertelement index` / `non-constant extractelement index` / `insertelement/extractelement index out of range` / `shuffle mask lane out of range` / `shufflevector input with unsupported or nested lane type` / `vector of i1 lanes unsupported (bit-packed layout)` / `vector-scalar bitcast (out of scope)` / `vector cast shape/lane mismatch` / `unsupported vector cast opcode` / `vector select condition must be i1 or <N x i1>` / `vector binop/compare/select: unsupported or nested lane type` | Vector-desugar pre-validation (`checkVectorDesugars` / `checkReprRecursive`) could not represent the shape — the function is left byte-identical and native | Restructure the vector access (constant lane indices, non-i1 lanes), or set `aggregates=0`. See [Vector instructions](#aggregate-support-on-rust-fronted-ir). |
+| `call-signature registry overflow (>65536 distinct FTys per engine)` | The module-wide call-signature registry would exceed the u16 index space | Pathological for real modules (each signature is a distinct `FunctionType`); split the module or reduce distinct call shapes. |
 | `cap_max_function_insts` | Global `-obf-max-function-insts` cap hit | Raise the global cap or do not annotate large functions. |
 | `budget_exhausted` | IR budget consumed by preceding passes | Raise `-obf-ir-budget-multiplier` or reduce intensity of pre-passes. |
+
+---
+
+## Aggregate support on Rust-fronted IR
+
+The bytecode ISA has scalar register files only (i32/i64/ptr/f64), but rustc IR
+is full of aggregates. `docs/VM_RUST_PLAN.md` §3 describes the Phase-1
+scalarisation that bridges them; this is the user-facing summary.
+
+**What is supported.** An aggregate SSA value — struct, array or fixed-vector,
+nested to leaves of `{i1,i8,i16,i32,i64,ptr,f32,f64}` — is bound to a preg slot
+pointing at an entry-block alloca, with field access done as
+`GEP(i8, base, byte-offset)` + a scalar leaf load/store. i1 leaves ride i8 plus
+zext/trunc. Constant aggregates become private globals (`undef`/`poison`
+concretised to zero bytes, so the output stays deterministic). Aggregate
+parameters are pre-loaded by the wrapper; aggregate returns of a virtualised
+function ride `OP_RET_VOID` + a wrapper load-back that preserves the exported
+signature. Calls returning an aggregate directly go through module-cached
+`__obf_vm_tramp_<callee>` sret trampolines.
+
+**Calling-convention attributes.** The engine marshals calls through a
+runtime-loaded callee pointer with a uniform, attribute-free parameter list, so
+a callee's `sret`/`byval`/`inreg`/`preallocated`/`elementtype`/`swiftself`
+parameters would be lost — and on AArch64 `sret` decides that the result-buffer
+pointer arrives in x8 rather than x0, shifting every argument. Each such call
+site is therefore forwarded through a module-cached `__obf_vm_cc_<callee>`
+trampoline whose body calls the callee as a direct `Function*`, where the backend
+reads the declaration's attributes. This runs independently of `aggregates`: it
+is an ABI correctness fix, and a function with no aggregate SSA value at all
+(still calling an sret-form helper) miscompiles without it.
+
+**Vector instructions (item 2, 2026-12-09).** Fixed-vector values bind to
+representation slots exactly like structs, and every lane-wise vector
+instruction is desugared into scalar leaf operations before emission:
+vector `load`/`store` (materialised through leaf copies), `insertelement`
+(representation + lane store), `extractelement` (eagerly rewritten to
+`GEP(i8, lane-offset)` + scalar leaf load), `shufflevector` with constant
+masks (`poison`/`undef` lanes concretised to zero bytes, following the
+constant determinisation contract), `bitcast` between equal-size supported
+vector/struct/array types (a byte-level reinterpretation = leaf copy),
+vector arithmetic/logic/shift binops, vector compares with non-i1 results,
+`select` with scalar or vector conditions, and vector casts
+(`trunc`/`zext`/`sext`/`fpext`/`fptrunc`/`fptosi`/`fptoui`/`sitofp`/
+`uitofp`, zipping source and destination leaf offsets — widths may differ,
+e.g. `<4 x i32> -> <4 x i8>`). Vector PHI nodes ride the normal demotion
+pipeline (demoted to alloca + load/store, which is then a vector load).
+rustc/clang `-O3` SLP- and loop-vectorised functions are no longer blocked
+on the vector shapes alone.
+
+**Still NOT supported** (function safe-skips and stays native, recorded
+reason): vectors containing `i1` lanes at any nesting depth — LLVM
+bit-packs i1 lanes in vector types (`getTypeStoreSize(<4 x i1>)` is 1 byte,
+measured: native clang `-O0` stores the mask `[0,0,0,1]` as the single byte
+`0x08`), which is inconsistent with the per-lane byte leaf layout;
+non-constant `insertelement`/`extractelement` indices; non-constant shuffle
+masks; vector↔scalar `bitcast`/casts; nested vector lanes; scalable
+vectors.
+
+**Variadic call sites (item 4, 2026-12-09).** Direct variadic calls inside a
+virtualised function are forwarded through module-cached
+`__obf_vm_vtramp_<callee>[.N]` trampolines whose bodies call the callee as a
+direct `Function*` with its declared variadic type — the engine's uniform
+all-fixed marshalling cannot reproduce targets whose va_arg convention makes
+the CALLER spill vararg-typed arguments (measured: AArch64-Darwin). This
+runs independently of `aggregates` (ABI correctness fix, same class as the
+`__obf_vm_cc_` trampolines above). A variadic *indirect* call (no resolvable
+callee) safe-skips; variadic *functions* themselves still safe-skip on
+`llvm.va_start`.
+
+> **Safe-skip contract — pre-validation and return rollback.** Aggregate
+> normalisation rewrites a function's body before emission decides whether the
+> function can actually be virtualised. Two failure shapes used to violate the
+> safe-skip contract (the 2026-12-09 hashbrown miscompilation, `docs/VM_RUST_PLAN.md`
+> §8.5 defect (4), root-caused and fixed in §8.6): a function that failed
+> emission after its aggregate returns had been swapped to undef placeholders
+> safe-skipped while running natively with `ret undef`; and a mid-normalisation
+> bail could leave a Case-3 trampoline beside the original call it replaced, so
+> the skipped function executed the callee twice. Both are closed:
+> `checkAggReprs()` validates the full request closure (including the
+> user-graph escape rule for trampolined calls) before any rewrite, so an
+> unrepresentable function is left byte-identical; and every aggregate-return
+> swap is journalled (`AggRetSwaps`) and rolled back with a faithful load off
+> the representation on every post-normalisation failure path.
+>
+> The `aggregates=0` knob remains as an A/B switch and conservative escape
+> hatch — it restores the pre-Phase-1 contract (every function touching an
+> aggregate SSA value safe-skips and stays native, with a recorded reason).
+> Because rustc emits no `annotate()` metadata, the knob is reached globally
+> through `-obf-all` rather than per-function annotations:
+>
+> ```sh
+> # direct opt
+> opt -passes=obfuscation -obf-all="vm(aggregates=0)" prog.ll -o prog_obf.ll
+> # cargo (the wrapper forwards LLVM_OBF_CARGO_OPTS to opt verbatim)
+> LLVM_OBF_CARGO_OPTS="-obf-all=vm(aggregates=0)" cargo build --release
+> ```
+>
+> Note `aggregates=0` does **not** disable the `sret`/`byval` ABI trampolines —
+> those are a correctness fix and run independently of the knob.
 
 ---
 
@@ -1018,8 +1138,11 @@ without being demoted. File a bug with the LLVM IR that triggers it.
 
 **`unsupported instruction: X`:**
 The BytecodeEmitter encountered an LLVM instruction it cannot translate. Common unsupported
-instructions include: `extractelement`, `insertelement`, `shufflevector`, `landingpad`,
-`catchpad`, `fneg` on non-double types. The function will be skipped.
+instructions include: `landingpad`, `catchpad`, `fneg` on non-double types, and (with
+`aggregates=0`) the vector instructions listed under "Still NOT supported" above —
+with `aggregates=1` (the default) `extractelement`/`insertelement`/`shufflevector`/vector
+`bitcast`/vector binops/compares/selects/casts are desugared lane-wise before emission.
+The function will be skipped.
 
 **Miscompile after O2:**
 If the obfuscated function produces wrong results after a subsequent `-O2` pass:

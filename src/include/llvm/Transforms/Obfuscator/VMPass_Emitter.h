@@ -30,6 +30,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Value.h"
@@ -49,6 +50,22 @@ namespace llvm {
 	class DataLayout;
 	class Instruction;
 	class Type;
+
+	// Aggregate-or-fixed-vector type gate.
+	//
+	// LLVM 23's Type::isAggregateType() covers structs and arrays ONLY --
+	// fixed vectors are aggregates for this pass's contract (docs/VM.md
+	// "Aggregate support on Rust-fronted IR": "struct, array or
+	// fixed-vector") but not for the API. Every root/binding/rejection gate
+	// in the VM pipeline (AggNorm phase scans and pre-validation, the
+	// emitter's argument and return-type dispatch) uses this predicate
+	// instead of the raw API, so vector SSA values take the representation
+	// path exactly like structs. Scalable vectors stay out: the leaf
+	// machinery does not flatten them, so they fail clean with
+	// "unsupported vector leaf type".
+	inline bool isVecAggType(Type* T) {
+		return T->isAggregateType() || isa<FixedVectorType>(T);
+	}
 
 	// ============================================================================
 	// BytecodeEmitter
@@ -78,6 +95,25 @@ namespace llvm {
 		};
 		SmallVector<PhiAllocaDesc, 8>    PHIAllocas;  // demoted PHI allocas, in preg order
 
+		// ── Phase 1: aggregate support ──────────────────────────────────────
+		/// Aggregate-typed function parameter: Pass 1 assigns it a preg slot
+		/// (like PHI allocas); buildVMEntry re-creates the alloca, stores the
+		/// incoming argument into it, and points the preg slot at it. The body
+		/// reaches fields through GEP+leaf load/store off that slot.
+		struct AggArgDesc {
+			AllocaInst* BodyAlloca = nullptr;  // the representation alloca (entry scan preg slot)
+			Argument* Arg = nullptr;           // incoming aggregate parameter
+			Type* AllocTy = nullptr;
+			std::string Name;
+		};
+		SmallVector<AggArgDesc, 4> AggArgAllocas;
+
+		// Set by VMImpl before run(): the normaliser's aggregate-repr map.
+		// The Ret path consults it to encode `ret <aggregate>` as OP_RET_VOID
+		// plus the representation's preg slot (recorded in AggRetPreg).
+		DenseMap<Value*, Value*>* AggReprsPtr = nullptr;
+		int AggRetPreg = -1;   // preg slot of the aggregate return representation
+
 		// Pre-load lists built during slot assignment; consumed by VMImpl::buildVMEntry.
 		SmallVector<std::pair<uint8_t, ConstantInt*>, 16>  ImmLoads;    // vreg   slot, ConstantInt (<=32-bit)
 		SmallVector<std::pair<uint8_t, ConstantInt*>, 16>  ImmLoads64;  // vreg64 slot, ConstantInt (i64)
@@ -88,6 +124,134 @@ namespace llvm {
 		uint8_t NVR64 = 0;  // total vreg64 slots used
 		uint8_t NPR = 0;  // total preg   slots used
 		uint8_t NFR = 0;  // total freg   slots used [Step 01.1]
+
+		// ── F11: liveness-based slot recycling (overflow-only) ──────────────
+		//
+		// The four register-file banks historically hard-capped at 250 slots
+		// (u8 operand space) and safe-skipped any function whose TOTAL value
+		// count exceeded the cap per bank -- a 300-instruction straight-line
+		// function was rejected even though only a couple of values are ever
+		// simultaneously live. What matters is liveness, so computeLiveMasks()
+		// runs before pre-assignment and classifies every recyclable pool
+		// value:
+		//
+		//   - CROSS-BLOCK values (live set spans >1 block) get a block mask
+		//     from a KILL-corrected liveness fixpoint. A slot may host them
+		//     only when the mask is disjoint from the union of all cross-block
+		//     hosts ever placed in it, and no block-local host in the slot
+		//     sits in one of the mask's blocks (the live-in backward closure
+		//     makes "B not in mask" exactly "B never executes inside the
+		//     value's live window").
+		//   - BLOCK-LOCAL values (live set == their single defining block)
+		//     get an in-block instruction-interval envelope: a slot may host
+		//     them in the same block only in non-overlapping def/last-read
+		//     order (operands read before results write within one
+		//     instruction, so lastRead(prev) == def(next) is safe), and in
+		//     ANY order across different blocks (two block-local values in
+		//     different blocks never interleave: each completes its whole
+		//     live window inside its own block visit).
+		//
+		// Recycling triggers ONLY when a bank actually hits its cap, so
+		// functions that fit today get byte-identical slot assignment (the
+		// hardening layers -- reg-enc keys, rolling keys, index masks,
+		// verifier -- observe no change at all).
+		//
+		// Exclusive values -- arguments, entry allocas (demoted PHIs,
+		// aggregate representations), materialised constants (preloaded into
+		// the register files at function entry) and aggregate-return
+		// representations (read back by the wrapper AFTER the engine
+		// returns, invisible to in-body liveness) -- are never in the pool
+		// and fail at the cap exactly as before.
+		//
+		// Design reference: amice vm_virtualize's register-pressure model
+		// (Apache-2.0); see docs/VM_RUST_PLAN.md F11/§1.6. True saturation
+		// (>250 simultaneously live values in one bank) still safe-skips --
+		// the cap remains the backstop.
+		static constexpr unsigned kMaskWords = 8;               // 512 blocks
+		static constexpr unsigned kMaxMaskBlocks = kMaskWords * 64;
+		static constexpr unsigned kSlotCap = 250;
+		struct LiveMask {
+			uint64_t W[kMaskWords] = {};
+			void setBit(unsigned B) { W[B >> 6] |= (uint64_t)1 << (B & 63); }
+			bool hasBit(unsigned B) const {
+				return (W[B >> 6] >> (B & 63)) & 1u;
+			}
+			bool intersects(const LiveMask& O) const {
+				uint64_t acc = 0;
+				for (unsigned i = 0; i < kMaskWords; ++i) acc |= W[i] & O.W[i];
+				return acc != 0;
+			}
+			void unionWith(const LiveMask& O) {
+				for (unsigned i = 0; i < kMaskWords; ++i) W[i] |= O.W[i];
+			}
+			// Single-bit test: returns the bit's index when exactly one bit
+			// is set, kNoBlock otherwise (portable C++17 -- no CTZ intrinsic).
+			static constexpr unsigned kNoBlock = 0xFFFFFFFFu;
+			unsigned singleBit() const {
+				unsigned Found = kNoBlock, Count = 0;
+				for (unsigned i = 0; i < kMaskWords; ++i) {
+					uint64_t x = W[i];
+					unsigned b = i * 64;
+					while (x) {
+						if (!(x & 1u)) { ++b; x >>= 1; continue; }
+						++Count;
+						if (Count == 1) Found = b;
+						else return kNoBlock;
+						x >>= 1; ++b;
+					}
+				}
+				return Count == 1 ? Found : kNoBlock;
+			}
+		};
+		struct PoolInfo {
+			LiveMask Mask;          // live blocks (cross-block: >1 bit)
+			bool BlockLocal = false;
+			bool ForceCross = false; // constants: entry-preload window, never
+									 // block-local (no instruction def order)
+			unsigned Block = 0;     // the single live block (BlockLocal only)
+			unsigned DefIdx = 0;    // instruction index of the def in Block
+			unsigned LastRead = 0;  // max instruction index reading V (BlockLocal)
+		};
+		struct SlotRecs {
+			LiveMask Union[kSlotCap];                    // cross-block hosts
+			DenseMap<unsigned, unsigned> Env[kSlotCap];  // block-local hosts: block -> lastRead
+		};
+		bool LiveRecycling = false;      // false => exact historical behavior
+		unsigned NumLiveBlocks = 0;
+		DenseMap<BasicBlock*, unsigned> LiveBlockIdx;
+		LiveMask AllLiveMask;            // every block bit set (exclusive)
+		DenseMap<Value*, unsigned> PoolValueIdx;    // pool value -> dense index
+		SmallVector<PoolInfo, 64> PoolInfos;        // dense index -> info
+		SlotRecs VRRecs, VR64Recs, PRRecs, FRRecs;
+
+		// Bank ids for PoolInfo bookkeeping.
+		static constexpr unsigned kBankVR = 0, kBankVR64 = 1, kBankPR = 2,
+								 kBankFR = 3, kBankNone = 4;
+		SmallVector<unsigned, 64> PoolBank;         // pool idx -> bank
+		// Constants discovered by the operand scan, in scan order. When a
+		// bank's total demand (args+allocas already placed + pool + consts)
+		// exceeds the cap, that bank's constants are PRE-ASSIGNED before the
+		// instruction-result pre-assignment (preAssignConstants): lazy
+		// materialisation would otherwise arrive at an exhausted bank with
+		// nowhere to go, and a constant's entry-preload window can overlap
+		// every recycled slot. Functions that fit keep the historical lazy
+		// order -- byte-identical.
+		SmallVector<Value*, 16> ConstPool;
+		bool ConstPreVR = false, ConstPreVR64 = false,
+			 ConstPrePR = false, ConstPreFR = false;
+
+		void initLiveBlocks(Function& F);
+		void computeLiveMasks(Function& F);
+		void preAssignConstants();
+		const PoolInfo* poolInfo(Value* V) const {
+			auto It = PoolValueIdx.find(V);
+			if (It == PoolValueIdx.end()) return nullptr;  // dedicated/exclusive
+			return &PoolInfos[It->second];
+		}
+		// F11: first compatible slot in the bank's records (and absorb the
+		// candidate's host record into it), or -1 when recycling is off or
+		// nothing is compatible.
+		int findRecyclableSlot(const PoolInfo& PI, SlotRecs& R, unsigned N);
 
 
 		// When an instruction cannot be virtualised Unsupported is set and run()
@@ -238,26 +402,52 @@ namespace llvm {
 		uint8_t newVR(Value* V) {
 			auto It = VR.find(V);
 			if (It != VR.end()) return It->second;
-			if (NVR >= 250) {
+			const PoolInfo* PI = poolInfo(V);
+			if (NVR >= kSlotCap) {
+				// F11: bank exhausted -- recycle a compatible slot before
+				// giving up (safe-skip backstop). Dedicated values (PI ==
+				// nullptr) are never recycled.
+				if (PI) {
+					int S = findRecyclableSlot(*PI, VRRecs, NVR);
+					if (S >= 0) { VR[V] = (uint8_t)S; return (uint8_t)S; }
+				}
 				Unsupported = true;
 				if (FailReason.empty()) FailReason = "vreg file overflow (>250 slots)";
 				return kInvalidSlot;
 			}
 			uint8_t S = NVR++;
 			VR[V] = S;
+			if (LiveRecycling) {
+				if (!PI) VRRecs.Union[S] = AllLiveMask;         // dedicated
+				else if (PI->BlockLocal)
+					VRRecs.Env[S][PI->Block] = PI->LastRead;    // block-local host
+				else VRRecs.Union[S].unionWith(PI->Mask);       // cross-block host
+			}
 			return S;
 		}
 
 		uint8_t newVR64(Value* V) {
 			auto It = VR64.find(V);
 			if (It != VR64.end()) return It->second;
-			if (NVR64 >= 250) {
+			const PoolInfo* PI = poolInfo(V);
+			if (NVR64 >= kSlotCap) {
+				// F11: see newVR -- recycle before failing.
+				if (PI) {
+					int S = findRecyclableSlot(*PI, VR64Recs, NVR64);
+					if (S >= 0) { VR64[V] = (uint8_t)S; return (uint8_t)S; }
+				}
 				Unsupported = true;
 				if (FailReason.empty()) FailReason = "vreg64 file overflow (>250 slots)";
 				return kInvalidSlot;
 			}
 			uint8_t S = NVR64++;
 			VR64[V] = S;
+			if (LiveRecycling) {
+				if (!PI) VR64Recs.Union[S] = AllLiveMask;
+				else if (PI->BlockLocal)
+					VR64Recs.Env[S][PI->Block] = PI->LastRead;
+				else VR64Recs.Union[S].unionWith(PI->Mask);
+			}
 			return S;
 		}
 
@@ -265,13 +455,25 @@ namespace llvm {
 		uint8_t newPR(Value* V) {
 			auto It = PR.find(V);
 			if (It != PR.end()) return It->second;
-			if (NPR >= 250) {
+			const PoolInfo* PI = poolInfo(V);
+			if (NPR >= kSlotCap) {
+				// F11: see newVR -- recycle before failing.
+				if (PI) {
+					int S = findRecyclableSlot(*PI, PRRecs, NPR);
+					if (S >= 0) { PR[V] = (uint8_t)S; return (uint8_t)S; }
+				}
 				Unsupported = true;
 				if (FailReason.empty()) FailReason = "preg file overflow (>250 slots)";
 				return kInvalidSlot;
 			}
 			uint8_t S = NPR++;
 			PR[V] = S;
+			if (LiveRecycling) {
+				if (!PI) PRRecs.Union[S] = AllLiveMask;
+				else if (PI->BlockLocal)
+					PRRecs.Env[S][PI->Block] = PI->LastRead;
+				else PRRecs.Union[S].unionWith(PI->Mask);
+			}
 			return S;
 		}
 
@@ -284,13 +486,25 @@ namespace llvm {
 		uint8_t newFR(Value* V) {
 			auto It = FR.find(V);
 			if (It != FR.end()) return It->second;
-			if (NFR >= 250) {
+			const PoolInfo* PI = poolInfo(V);
+			if (NFR >= kSlotCap) {
+				// F11: see newVR -- recycle before failing.
+				if (PI) {
+					int S = findRecyclableSlot(*PI, FRRecs, NFR);
+					if (S >= 0) { FR[V] = (uint8_t)S; return (uint8_t)S; }
+				}
 				Unsupported = true;
 				if (FailReason.empty()) FailReason = "freg file overflow (>250 slots)";
 				return kInvalidSlot;
 			}
 			uint8_t S = NFR++;
 			FR[V] = S;
+			if (LiveRecycling) {
+				if (!PI) FRRecs.Union[S] = AllLiveMask;
+				else if (PI->BlockLocal)
+					FRRecs.Env[S][PI->Block] = PI->LastRead;
+				else FRRecs.Union[S].unionWith(PI->Mask);
+			}
 			return S;
 		}
 
@@ -332,8 +546,17 @@ namespace llvm {
 
 		// ── Slot resolution with constant materialisation ────────────────────
 
-		// resolve vreg slot, materialising ConstantInt on first use
+		// resolve vreg slot, materialising ConstantInt on first use.
+		// UndefValue concretises to zero: dead-path PHI incoming values
+		// (rustc -O3 `phi i64 [undef, %start]`) survive demotion as
+		// `store i64 undef`, and undef is neither a ConstantInt (materialised
+		// below) nor an instruction result (pass-1 slot-assigned), so without
+		// this the accessor asserts. Any concretisation is legal for undef;
+		// zero keeps the bytecode deterministic. ConstantExpr operands are
+		// likewise invisible to slot assignment -- fail gracefully instead.
 		uint8_t vr(Value* V) {
+			if (isa<UndefValue>(V))
+				V = ConstantInt::get(V->getType(), 0);
 			if (auto* CI = dyn_cast<ConstantInt>(V)) {
 				if (CI->getType()->getIntegerBitWidth() > 32) { markUnsupportedValue(V); return 0; }
 				auto It = VR.find(V);
@@ -342,12 +565,19 @@ namespace llvm {
 				ImmLoads.push_back({ S, CI });
 				return S;
 			}
+			if (isa<ConstantExpr>(V)) {
+				markUnsupportedValue(V, "constant-expression operand");
+				return 0;
+			}
 			auto It = VR.find(V);
 			assert(It != VR.end() && "vr(): untracked value");
 			return It->second;
 		}
 
 		uint8_t vr64(Value* V) {
+			// UndefValue → zero, ConstantExpr → graceful fail (see vr()).
+			if (isa<UndefValue>(V))
+				V = ConstantInt::get(Type::getInt64Ty(V->getContext()), 0);
 			if (auto* CI = dyn_cast<ConstantInt>(V)) {
 				if (!CI->getType()->isIntegerTy(64)) { markUnsupportedValue(V); return 0; }
 				auto It = VR64.find(V);
@@ -355,6 +585,10 @@ namespace llvm {
 				uint8_t S = newVR64(V);
 				ImmLoads64.push_back({ S, CI });
 				return S;
+			}
+			if (isa<ConstantExpr>(V)) {
+				markUnsupportedValue(V, "constant-expression operand");
+				return 0;
 			}
 			auto It = VR64.find(V);
 			assert(It != VR64.end() && "vr64(): untracked value");
@@ -365,6 +599,9 @@ namespace llvm {
 		uint8_t pr(Value* V) {
 			auto It = PR.find(V);
 			if (It != PR.end()) return It->second;
+			// UndefValue pointers concretise to null (see vr()).
+			if (isa<UndefValue>(V))
+				V = Constant::getNullValue(V->getType());
 			assert(isa<Constant>(V) && "pr(): untracked non-const ptr");
 			uint8_t S = newPR(V);
 			PtrLoads.push_back({ S, V });
@@ -378,6 +615,9 @@ namespace llvm {
 		// f32 to f64 when loading the slot via OP_LOADI_F (ImmLoadsF path).
 
 		uint8_t fr(Value* V) {
+			// UndefValue floats concretise to +0.0 (see vr()).
+			if (isa<UndefValue>(V))
+				V = ConstantFP::get(V->getType(), 0.0);
 			if (auto* CFP = dyn_cast<ConstantFP>(V)) {
 				Type* Ty = CFP->getType();
 				if (!Ty->isFloatTy() && !Ty->isDoubleTy()) {

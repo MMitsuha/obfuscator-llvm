@@ -253,23 +253,23 @@ void VMImpl::buildCalleeGlobal() {
 	GVCallees->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
 	VMCallSites += (unsigned)Cs.size();
 
-	// emit GVFTyIndices [C x i8] and populate shared FTy registry.
+	// emit GVFTyIndices [C x i16] and populate shared FTy registry.
 	UniqueFTys.clear();
 	auto* SS = VMEngine::getSharedState(M, EngineId);
-	SmallVector<uint8_t, 8> IdxBytes;
+	SmallVector<uint16_t, 8> IdxBytes;
 	IdxBytes.reserve(E.CalleeFTyTab.size());
 	for (FunctionType* FTy : E.CalleeFTyTab) {
 		auto [It, Inserted] = SS->FTyToIdx.try_emplace(
-			FTy, (uint8_t)SS->SharedFTys.size());
+			FTy, (uint16_t)SS->SharedFTys.size());
 		if (Inserted) SS->SharedFTys.push_back(FTy);
 		IdxBytes.push_back(It->second);
 	}
 	UniqueFTys.assign(SS->SharedFTys.begin(), SS->SharedFTys.end());
 	SmallVector<Constant*, 8> IdxConsts;
 	IdxConsts.reserve(IdxBytes.size());
-	for (uint8_t Idx : IdxBytes)
-		IdxConsts.push_back(ConstantInt::get(I8Ty, Idx));
-	auto* IATy = ArrayType::get(I8Ty, IdxConsts.size());
+	for (uint16_t Idx : IdxBytes)
+		IdxConsts.push_back(ConstantInt::get(I16Ty, Idx));
+	auto* IATy = ArrayType::get(I16Ty, IdxConsts.size());
 	GVFTyIndices = new GlobalVariable(M, IATy, /*isConstant=*/true,
 		GlobalValue::PrivateLinkage,
 		ConstantArray::get(IATy, IdxConsts),

@@ -180,7 +180,15 @@ rustc -O --edition 2021 "$WORK/rust_base.rs" -o "$WORK/rust_base"
 RUST_BASE=$("$WORK/rust_base")
 
 rustc -O -Ccodegen-units=1 --crate-type=lib --emit=llvm-ir \
+  -C panic=abort \
   "$WORK/rust_lib.rs" -o "$WORK/rust.ll"
+# panic=abort: the vm pass safe-skips functions with invoke/landingpad edges
+# (the bytecode ISA has no unwind edges -- docs/VM_RUST_PLAN.md F1), and
+# rustc's default unwind strategy puts invokes in every function that can
+# panic. With abort-based panics the lib IR is fully virtualisable, so the
+# vm matrix row below exercises real virtualisation end to end. The classic
+# passes are unaffected by the panic strategy, and classify() never panics,
+# so RUST_BASE output parity is unchanged.
 
 echo
 echo "== Rust frontend (rustc --emit=llvm-ir -> opt -> llc -> rustc link) =="
@@ -212,6 +220,16 @@ run_rust_passes substitution "substitution"
 run_rust_passes split "split-basic-blocks"
 run_rust_passes flattening "flattening"
 run_rust_passes all "bogus,substitution,split-basic-blocks,flattening"
+# VM_RUST_PLAN §5 item 3.2: the vm (and mba) rows were the gap that let the
+# Rust-fronted virtualisation failures go unnoticed -- verify.sh only covered
+# the four classic passes. These rows drive the full rustc round trip
+# (--emit=llvm-ir -> opt -passes=<pass> -> llc -> ar -> rustc link) and check
+# output parity against RUST_BASE. The lib IR is emitted with panic=abort
+# above, so classify() carries no invoke edges and the vm pass virtualises it
+# for real (skip reasons, when any, would still link+run natively -- parity
+# holds either way; the IR-line growth report shows virtualisation happened).
+run_rust_passes vm "vm"
+run_rust_passes mba "mba"
 
 # ------------------------------------------------------- deterministic seeding
 echo

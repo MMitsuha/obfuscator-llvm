@@ -382,6 +382,26 @@ namespace llvm {
 		// structural resilience, highest .text cost. Off = use enginePoolSize.
 		bool     perFnEngine = false;
 
+		// aggregates: enable Phase-1 aggregate scalarisation
+		// (VMImpl::normalizeAggregates + trampolineCCAttrCalls). Off restores
+		// the pre-Phase-1 contract: every function touching an aggregate SSA
+		// value (struct/array/fixed-vector param, insertvalue/extractvalue,
+		// aggregate-returning call or return) safe-skips and stays native.
+		//
+		// HISTORY: this knob was added 2026-12-09 as a safety valve for the
+		// hashbrown miscompilation (§8.5 defect (4): "Hash table capacity
+		// overflow" panic on the first `HashMap::insert`). Root-caused the
+		// same day: normalizeAggregates swapped aggregate returns to undef
+		// before emission, and a function that then failed emission
+		// (vector loads) safe-skipped while running natively with `ret undef`
+		// -- capacity_to_buckets fed undef bucket counts into the growth
+		// computation. Fixed by the AggRetSwaps journal + rollbackAggRets()
+		// on every post-normalisation failure path, plus the checkAggReprs()
+		// pre-validation that makes mid-normalisation bails impossible
+		// (§8.6). The knob stays as an A/B switch and a conservative escape
+		// hatch; default ON.
+		bool     aggregates = true;
+
 		static VMPassConfig fromPassConfig(const PassConfig& PC);
 		bool validate() const;
 	};

@@ -134,6 +134,7 @@ VMPassConfig VMPassConfig::fromPassConfig(const PassConfig& PC) {
 	getUInt("enginePoolSize", Cfg.enginePoolSize);
 	getBool("metamorphicEngines", Cfg.metamorphicEngines);
 	getBool("perFnEngine", Cfg.perFnEngine);
+	getBool("aggregates", Cfg.aggregates);
 
 	// lazyDecrypt requires encBytecode — nothing to defer if bytecode isn't encrypted.
 	if (!Cfg.encBytecode) Cfg.lazyDecrypt = false;

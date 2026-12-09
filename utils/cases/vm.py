@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from ._common import (
     Registry, ann_extra,
+    render_vm_v7_aggr_program,
+    render_vm_v7_aggcc_program,
+    render_vm_v7_aggesc_program,
+    render_vm_v7_aggret_program,
+    render_vm_v7_bools_program,
+    render_vm_v7_vecs_program,
+    render_vm_v7_pressure_program,
     render_vm_v7_call_i64_args_program,
     render_vm_v7_call_i64_ret_program,
     render_vm_v7_call_program,
@@ -232,9 +239,20 @@ def register(reg: Registry, **_opts) -> None:
             gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_callees_global"],
             category="vm",
             src_override=render_vm_v7_call_i64_args_program(vm_v7))
+    # Variadic call sites are forwarded through module-cached
+    # @__obf_vm_vtramp_ trampolines (VMImpl::trampolineVarargCalls): the
+    # engine marshals a plain non-variadic call and the trampoline's direct
+    # call lets the backend apply the target's va_arg convention. (The old
+    # uniform all-fixed marshalling made AArch64-Darwin callees read an
+    # unsaved vararg area -- constant garbage R=; see the mechanism comment
+    # in VMPass_AggNorm.cpp.) This case asserts virtualisation + trampoline
+    # presence + differential output, covering int varargs (vadd, two shapes
+    # -> suffix-disambiguated trampolines), FP varargs (vsumd) and the
+    # ptr+int printf shape in the virtualised main.
     reg.add(name="rt_vm_v7_call_vararg", passes=["vm"],
             ann_override=vm_v7,
-            gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_callees_global"],
+            gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_callees_global",
+                                   "vm_vararg_tramp_present"],
             category="vm",
             src_override=render_vm_v7_call_vararg_program(vm_v7))
     reg.add(name="rt_vm_v7_call_i64_ret", passes=["vm"],
@@ -1233,3 +1251,64 @@ def register(reg: Registry, **_opts) -> None:
             ann_override=vm_v7_preset_max,
             extra_opts=_DBG, gates=["seed_determinism"], category="vm",
             src_override=render_vm_v7_multi_function_program(vm_v7_preset_max))
+
+    # ── Rust-shape coverage (VM_RUST_PLAN Phase 0/1: F2-F11) ──
+    # These three cases are the in-suite regression net for the emitter
+    # extension: aggregate scalarisation (sret trampolines, leaf-slot binding,
+    # multi-return consolidation), i1/ptr-icmp/narrow-cast support with the
+    # intrinsic tiers (fshl/fshr, ctpop/ctlz/cttz, with.overflow, chunked
+    # memory intrinsics), and the F11 register-pressure stress that only
+    # virtualises with liveness-based slot recycling. Each runs the standard
+    # differential-output correctness gate on top of the structural gates.
+    reg.add(name="rt_vm_v7_aggr", passes=["vm"],
+            ann_override=vm_v7,
+            gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_agg_tramp_present",
+                                   "vm_wrap_intrinsic_present"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_aggr_program(vm_v7))
+    # ABI-attribute coverage: the case above uses a 16-byte struct, which the
+    # AArch64/sysv ABI returns in x0/x1 with no `sret` attribute -- so it never
+    # exercises the attribute loss described in vm_cc_tramp_present. This one
+    # is all >16-byte aggregates, where clang emits the sret form.
+    reg.add(name="rt_vm_v7_aggcc", passes=["vm"],
+            ann_override=vm_v7,
+            gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_cc_tramp_present"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_aggcc_program(vm_v7))
+    # §8.5 defect (4) regression nets: the aggregate-return rollback (a skipped
+    # function must return real values, not the swapped-in undef) and the
+    # normalisation pre-validation (a clean skip leaves no half-run rewrites).
+    reg.add(name="rt_vm_v7_aggret", passes=["vm"],
+            ann_override=vm_v7,
+            gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_agg_tramp_present"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_aggret_program(vm_v7))
+    reg.add(name="rt_vm_v7_aggesc", passes=["vm"],
+            ann_override=vm_v7,
+            gates=["vm_agg_tramp_absent"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_aggesc_program(vm_v7))
+    reg.add(name="rt_vm_v7_bools", passes=["vm"],
+            ann_override=vm_v7,
+            gates=VM_CORE_GATES + ["vm_enc_ctor"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_bools_program(vm_v7))
+    # item-2 / F12 vector-instruction desugars: clang -O0 vector_size
+    # extensions emit add/shl/xor/and <4 x i32>, shufflevector, convertvector
+    # round trips, vector loads/stores, a loop-carried vector phi and
+    # <4 x i32>-returning helpers. Gates: the case-3 sret trampoline fired
+    # (vm_agg_tramp_present) and lane-wise representation allocas are in the
+    # IR (vm_vec_desugar_present), on top of the differential-output
+    # correctness gate every case carries.
+    reg.add(name="rt_vm_v7_vecs", passes=["vm"],
+            ann_override=vm_v7,
+            gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_callees_global",
+                                   "vm_agg_tramp_present",
+                                   "vm_vec_desugar_present"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_vecs_program(vm_v7))
+    reg.add(name="rt_vm_v7_pressure", passes=["vm"],
+            ann_override=vm_v7,
+            gates=VM_CORE_GATES + ["vm_enc_ctor"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_pressure_program(vm_v7))

@@ -128,7 +128,15 @@ namespace llvm {
 		// a lone `and` nor the bit-test compare. pred byte is EQ or NE only.
 		OP_ANDCMPZ = 0x37,  // dst:u8 a:u8 b:u8 pred:u8  (5 bytes) -- dst = ((a&b) <eq|ne> 0) (i32 0/1)
 
-		OP_COUNT = 0x38
+		// OP_INTTOPTR64 -- 64-bit-source inttoptr, the mirror of OP_PTRTOINT64
+		// (0x13). rustc -O3 represents fat pointers as [2 x i64] and rebuilds
+		// the data pointer with `inttoptr i64 %x to ptr` on every slice/str
+		// access; without this opcode those functions safe-skip. Encoding is
+		// identical to OP_INTTOPTR: dstp:u8 src64:u8 (3 bytes), only the
+		// source register file differs (vreg64).
+		OP_INTTOPTR64 = 0x38,  // dstp:u8 src64:u8  (3 bytes)
+
+		OP_COUNT = 0x39
 	};
 
 	// Max handler-body variants per opcode in the shared __vm_engine.
@@ -143,7 +151,7 @@ namespace llvm {
 	// M4 hooks them behind opaque-false guards). Count driven by
 	// VMPassConfig.handlerDecoys (0 = off = zero decoys registered).
 	static constexpr unsigned kMaxDecoys      = 32;
-	static constexpr uint8_t  OP_DECOY_BASE   = 0x38;  // == OP_COUNT
+	static constexpr uint8_t  OP_DECOY_BASE   = 0x39;  // == OP_COUNT
 	static constexpr unsigned OP_COUNT_TOTAL  = (unsigned)OP_DECOY_BASE + kMaxDecoys;  // 0x58
 	static_assert((unsigned)OP_DECOY_BASE == (unsigned)OP_COUNT, "OP_DECOY_BASE must sit immediately after real opcodes");
 

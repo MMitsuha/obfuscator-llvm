@@ -363,7 +363,13 @@ def vm_bindadeb_ctor_present(ir: str) -> Optional[str]:
     body = extract_fn_body(ir, m.group(1))
     if body is None:
         return "vm.adbind.ctor matched but function body extraction failed"
-    if "IsDebuggerPresent" not in body:
+    # The detection API chain (IsDebuggerPresent / CheckRemoteDebuggerPresent
+    # / NtQueryInformationProcess) is Windows-only -- buildAntiDebugKeyBindCtor
+    # emits the ctor with no detection calls on other targets (the combined bit
+    # stays 0). Require the full chain on Windows triples; require ctor +
+    # combine block elsewhere so the gate stays meaningful on darwin/linux CI.
+    is_windows = bool(re.search(r'target triple = "[^"]*windows', ir))
+    if is_windows and "IsDebuggerPresent" not in body:
         return "vm.adbind.ctor found but no IsDebuggerPresent call inside it"
     if not re.search(r"vm\.adbind\.combine\b", body):
         return "vm.adbind.ctor found but no vm.adbind.combine (mask-XOR) block"
@@ -629,4 +635,96 @@ def vm_perfn_engine(ir: str) -> Optional[str]:
     if len(engines) < len(userfns):
         return (f"{len(engines)} distinct engines for {len(userfns)} virtualized "
                 "functions — not a per-function engine build")
+    return None
+
+
+@register("vm_agg_tramp_present")
+def vm_agg_tramp_present(ir: str) -> Optional[str]:
+    # Phase-1 aggregate machinery: struct-returning native calls are rewritten
+    # to module-cached sret trampolines (@__obf_vm_tramp_<callee>) whose
+    # bodies bulk-store the aggregate result. Presence proves the trampoline
+    # path actually fired in this build (paired with the differential-output
+    # correctness gate every case carries).
+    if not re.search(r"@__obf_vm_tramp_", ir):
+        return "no __obf_vm_tramp_ sret trampoline — aggregate-return call path not exercised"
+    return None
+
+
+@register("vm_agg_tramp_absent")
+def vm_agg_tramp_absent(ir: str) -> Optional[str]:
+    # Inverse of vm_agg_tramp_present, for the safe-skip contract: a function
+    # whose aggregate normalisation cannot complete (checkAggReprs pre-
+    # validation, docs/VM_RUST_PLAN.md §8.5 defect (4) family) must be left
+    # byte-identical -- no trampoline may survive from a half-run rewrite.
+    # Pre-validation made the mid-Phase-B bail impossible; this gate proves
+    # the clean skip (rt_vm_v7_aggesc).
+    if re.search(r"@__obf_vm_tramp_", ir):
+        return "aggregate trampoline present — normalisation bailed after rewriting (half-normalised body)"
+    return None
+
+
+@register("vm_cc_tramp_present")
+def vm_cc_tramp_present(ir: str) -> Optional[str]:
+    # ABI-attribute trampolines: the engine marshals calls through a runtime
+    # callee pointer with an attribute-free parameter list, so a callee's
+    # `sret`/`byval`/`inreg` parameter attributes are lost and the AArch64
+    # register assignment shifts (sret buffer belongs in x8, not x0).
+    # VMImpl::trampolineCCAttrCalls() forwards those call sites through
+    # module-cached @__obf_vm_cc_<callee> trampolines whose bodies call the
+    # callee as a direct Function*, preserving the attributes. Presence proves
+    # the path fired; the case's differential-output gate proves it is correct.
+    if not re.search(r"@__obf_vm_cc_", ir):
+        return "no __obf_vm_cc_ trampoline — sret/byval call path not exercised"
+    return None
+
+
+@register("vm_wrap_intrinsic_present")
+def vm_wrap_intrinsic_present(ir: str) -> Optional[str]:
+    # Phase-0 Tier F: whitelisted intrinsics (ctpop/ctlz/cttz and the memory
+    # family) cannot ride OP_CALL (LLVM forbids intrinsic addresses in the
+    # callee table), so the normaliser rewrites each call site to a cached
+    # wrapper (@__obf_vm_wrap_llvm.*). Presence proves the wrapper path fired.
+    if not re.search(r"@__obf_vm_wrap_llvm\.", ir):
+        return "no __obf_vm_wrap_llvm.* intrinsic wrapper — Tier F path not exercised"
+    return None
+
+
+@register("vm_vararg_tramp_present")
+def vm_vararg_tramp_present(ir: str) -> Optional[str]:
+    # item-4 variadic forwarding: direct variadic call sites are rewritten to
+    # module-cached @__obf_vm_vtramp_<callee>[.N] trampolines whose bodies make
+    # the direct variadic call the backend can marshal per the target's va_arg
+    # convention. Presence proves the forwarding path actually fired in this
+    # build (paired with the differential-output correctness gate every case
+    # carries).
+    if not re.search(r"@__obf_vm_vtramp_", ir):
+        return "no __obf_vm_vtramp_ variadic trampoline — vararg call path not exercised"
+    return None
+
+
+@register("vm_vec_desugar_present")
+def vm_vec_desugar_present(ir: str) -> Optional[str]:
+    # item-2 / F12 vector desugars: lane-wise rebuilds allocate representation
+    # allocas named vec.shl (shufflevector), vec.bin (binops), vec.ins
+    # (insertelement), vec.sel / vec.cmp / vec.cast / vec.bc, and desugared
+    # extractelements leave ve.g byte-offset GEPs behind. Presence proves the
+    # vector path actually fired in this build (paired with the
+    # differential-output correctness gate every case carries).
+    if not re.search(r"%(vec\.(shl|bin|ins|sel|cmp|cast|bc)|ve\.g)\b", ir):
+        return "no vector desugar artifacts (vec.*/ve.g) — F12 vector path not exercised"
+    return None
+
+
+@register("vm_not_virtualised")
+def vm_not_virtualised(ir: str) -> Optional[str]:
+    # Inverse of vm_dispatch_present: asserts the vm pass left the module
+    # native. General-purpose safe-skip contract utility (added for the
+    # variadic-call guard era, when rt_vm_v7_call_vararg asserted that any
+    # function containing a variadic call safe-skipped; the guard is now a
+    # backstop for unresolvable variadic INDIRECT calls only -- see
+    # VMImpl::trampolineVarargCalls). Paired with the differential-output
+    # correctness gate this proves the safe-skip contract end to end: correct
+    # output, zero vm structures.
+    if re.search(r"vm\.dispatch\b|vm\.bytecode\b|vm\.entry\b", ir):
+        return "vm structures found — function was virtualised despite the expected safe-skip"
     return None

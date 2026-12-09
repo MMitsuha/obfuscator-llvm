@@ -554,12 +554,20 @@ void VMImpl::buildHandlersConv() {
 	}
 
 
-	//  OP_INTTOPTR -- [dstp:u8 src:u8] 
+	//  OP_INTTOPTR -- [dstp:u8 src:u8]
 	{
 		auto B = mkOpc(OP_INTTOPTR, "inttoptr");
 		Value* IP = advIP(B, 2);
 		Value* DP = rdPR(B, IP, 0, "vm.pp.d"), * Src = rdVR(B, IP, 1, "vm.pp.s");
 		stPR(B, DP, B.CreateIntToPtr(ldVR(B, Src), PtrTy, "vm.pp.v")); nextInsn(B);
+	}
+
+	//  OP_INTTOPTR64 -- [dstp:u8 src64:u8]  (rustc fat-pointer rebuild)
+	{
+		auto B = mkOpc(OP_INTTOPTR64, "inttoptr64");
+		Value* IP = advIP(B, 2);
+		Value* DP = rdPR(B, IP, 0, "vm.pp64.d"), * Src = rdVR64(B, IP, 1, "vm.pp64.s");
+		stPR(B, DP, B.CreateIntToPtr(ldVR64(B, Src), PtrTy, "vm.pp64.v")); nextInsn(B);
 	}
 
 }
@@ -1256,12 +1264,25 @@ void VMImpl::buildCall2(VMOp Opc, const Twine& Name, llvm::VMEngine::RetKind2 RK
 	}
 
 
-	// Load FTyIdx from GVFTyIndices[FnIdx].
+	// Load FTyIdx from GVFTyIndices[FnIdx].  The load must be built whenever
+	// the engine has an fty_indices source -- NOT gated on UniqueFTys being
+	// non-empty at population time: in shared-engine mode the engine is
+	// populated by the FIRST virtualised function, which may contain no calls
+	// (empty UniqueFTys), while ensureCallFTyCases() later adds case blocks
+	// for subsequent functions' FunctionTypes. A switch condition baked as
+	// the constant 0 would pin every runtime dispatch to case 0 regardless of
+	// what the calling function's own fty_indices table says, mis-marshalling
+	// calls whose FTy index is > 0 (e.g. an i64-arg call dispatched into an
+	// i32-arg case -- silent garbage, seen with rustc -O0 modules where a
+	// call-free rotate helper is virtualised before the calling function).
+	// Per-function engines with no callees keep EffFTyIndices null and still
+	// bake the constant -- their bytecode holds no call opcodes, so the dead
+	// switch is never dispatched.
 	Value* FTyIdx = B.getInt32(0);
-	if (EffFTyIndices && !UniqueFTys.empty()) {
+	if (EffFTyIndices) {
 		Value* FnIdx64b = B.CreateZExt(FnIdx, I64Ty, "vm.cl.fi64b");
-		Value* FTyIdxByte = B.CreateLoad(I8Ty,
-			B.CreateGEP(I8Ty, EffFTyIndices, FnIdx64b, "vm.cl.fig"),
+		Value* FTyIdxByte = B.CreateLoad(I16Ty,
+			B.CreateGEP(I16Ty, EffFTyIndices, FnIdx64b, "vm.cl.fig"),
 			"vm.cl.ftyi");
 		FTyIdx = B.CreateZExt(FTyIdxByte, I32Ty, "vm.cl.ftyx");
 	}
@@ -1349,8 +1370,34 @@ void VMImpl::buildCall2(VMOp Opc, const Twine& Name, llvm::VMEngine::RetKind2 RK
 		}
 
 
-		auto* CallFTy = FunctionType::get(RetTy, ATys, isVA);
-		auto* CI = CB.CreateCall(CallFTy, Callee, CA, IsVoid ? "" : "vm.cl.rv");
+		// Narrow integer returns (zeroext i1/i8/i16 -- Rust bools): the ABI
+		// returns them in the low byte/halfword with undefined upper bits,
+		// so call with an exact-width type and zext into the i32 register
+		// slot rather than reading w0 as i32 directly.
+		Type* CaseRTy = RetTy;
+		if (!IsVoid && RetTy == I32Ty) {
+			Type* CRT = SrcFTy->getReturnType();
+			if (CRT->isIntegerTy()) {
+				unsigned BW = CRT->getIntegerBitWidth();
+				if (BW > 0 && BW < 32)
+					CaseRTy = (BW <= 8) ? (Type*)I8Ty : (Type*)I16Ty;
+			}
+		}
+		auto* CallFTy = FunctionType::get(CaseRTy, ATys, isVA);
+		Value* CI = CB.CreateCall(CallFTy, Callee, CA, IsVoid ? "" : "vm.cl.rv");
+		if (!IsVoid && CaseRTy != RetTy)
+			CI = CB.CreateZExt(CI, RetTy, "vm.cl.rv.ext");
+		// i1 returns: canonicalise to 0/1 in the vreg. The ABI leaves the
+		// upper bits of w0 unspecified for i1 returns that lack the zeroext
+		// attribute, and downstream i1 consumers (logic ops, narrow icmp,
+		// trunc-to-i1 casts, br conditions) read the raw vreg -- masking bit
+		// 0 here makes every call-produced i1 value canonical, which is what
+		// the narrow-width acceptance paths in isize()/emit() rely on.
+		if (!IsVoid && RetTy == I32Ty) {
+			Type* CRT = SrcFTy->getReturnType();
+			if (CRT->isIntegerTy() && CRT->getIntegerBitWidth() == 1)
+				CI = CB.CreateAnd(CI, CB.getInt32(1), "vm.cl.rv.m1");
+		}
 		if (!IsVoid && RetPHI) RetPHI->addIncoming(CI, CB.GetInsertBlock());
 		CB.CreateBr(MergeBB);
 	}

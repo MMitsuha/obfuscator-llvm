@@ -28,6 +28,11 @@
 #       --entry NAME      entry point name for --no-split (default: __obf_main)
 #       --plugin FILE     pass plugin            (default: build/libLLVMObfuscator.dylib)
 #       --llvm-bin DIR    directory holding opt/llc
+#   -R, --rustc-opt ARGS  extra rustc args for the IR-emission and driver-link
+#                         invocations, e.g. -R "-C panic=abort" (the vm pass
+#                         rejects functions with invoke/landingpad edges;
+#                         rustc's default unwind strategy puts those in every
+#                         function that can panic)
 #   -h, --help
 #
 # Available passes (classic names and xollvm IDs both work):
@@ -60,6 +65,7 @@ EDITION=2021
 ENTRY="__obf_main"
 PLUGIN="${LLVM_OBF_PLUGIN:-$REPO_ROOT/build/libLLVMObfuscator.dylib}"
 LLVM_BIN=""
+RUSTC_OPTS=()
 WORKDIR=""
 VERIFY=0
 NO_SPLIT=0
@@ -82,6 +88,7 @@ while [ $# -gt 0 ]; do
     --entry)       ENTRY="$2"; shift 2 ;;
     --plugin)      PLUGIN="$2"; shift 2 ;;
     --llvm-bin)    LLVM_BIN="$2"; shift 2 ;;
+    -R|--rustc-opt) read -r -a _ro <<< "$2"; RUSTC_OPTS+=("${_ro[@]}"); shift 2 ;;
     --lib)         LIB_SRC="$2"; shift 2 ;;
     --driver)      DRIVER_SRC="$2"; shift 2 ;;
     -h|--help)     usage; exit 0 ;;
@@ -162,7 +169,7 @@ echo "  workdir  : $WORKDIR"
 # ------------------------------------------------------------------- pipeline
 echo "  [1/5] rustc --emit=llvm-ir"
 rustc -C "opt-level=$OPT_LEVEL" -Ccodegen-units=1 --crate-type=lib --emit=llvm-ir \
-      --edition "$EDITION" "$LIB_SRC" -o "$LL.ll"
+      --edition "$EDITION" "${RUSTC_OPTS[@]+${RUSTC_OPTS[@]}}" "$LIB_SRC" -o "$LL.ll"
 
 echo "  [2/5] opt -load-pass-plugin"
 opt -S -load-pass-plugin="$PLUGIN" -passes="$PASSES" \
@@ -177,8 +184,8 @@ LIBNAME="lib${BASE}_obf.a"
 ar rcs "$WORKDIR/$LIBNAME" "$LL.obf.o"
 
 echo "  [5/5] rustc link"
-rustc --edition "$EDITION" -C "opt-level=$OPT_LEVEL" "$DRIVER_SRC" -L "$WORKDIR" \
-      -l "static=${BASE}_obf" -o "$OUTPUT"
+rustc --edition "$EDITION" -C "opt-level=$OPT_LEVEL" "${RUSTC_OPTS[@]+${RUSTC_OPTS[@]}}" \
+      "$DRIVER_SRC" -L "$WORKDIR" -l "static=${BASE}_obf" -o "$OUTPUT"
 
 # growth report
 ORIG_LINES=$(wc -l < "$LL.ll" | tr -d ' ')

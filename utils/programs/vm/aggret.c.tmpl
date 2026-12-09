@@ -1,0 +1,52 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+// Aggregate-return rollback regression net for the vm pass (docs/VM_RUST_PLAN.md
+// §8.5 defect (4), root-caused 2026-12-09): normalizeAggregates swaps every
+// aggregate `ret` operand to an undef placeholder -- the representation preg
+// slot carries the value to the wrapper (OP_RET_VOID + load-back). When the
+// function then FAILS bytecode emission it safe-skips, and pre-fix the body
+// ran natively returning UNDEF. hashbrown's growth computation read the
+// undef bucket counts ("Hash table capacity overflow" panic on the first
+// insert); rollbackAggRets() now restores a faithful load off the
+// representation on every post-normalisation failure path.
+//
+// Shape: the helper `vec_agg_ret` returns an aggregate ([2 x i64] -- clang
+// -O0 register-returns 16-byte structs as arrays, no sret) AND contains a
+// vector load, which is not encodable (F12 accepted limitation), so the
+// helper must safe-skip with a CORRECT return value. `obf_target` is
+// virtualised and reaches the helper through the Case-3 sret trampoline;
+// the differential-output gate proves the trampoline did not read undef.
+
+typedef struct {{ int64_t a; int64_t b; }} P2;
+typedef int64_t V2 __attribute__((vector_size(16)));
+
+// Annotated like obf_target: the vm pass is annotation-gated, and the defect
+// under test lives in the CALLEE's own normalisation (swap the aggregate
+// return, then fail emission on the vector load and safe-skip).
+__attribute__((noinline, annotate("{annotation}")))
+static P2 vec_agg_ret(const V2* p, int64_t n) {{
+    int64_t s = (*p)[0] ^ (*p)[1];   // load <2 x i64> -- emission fails here
+    P2 q;
+    q.a = n + s;
+    q.b = n - s;
+    return q;                        // aggregate return -- swapped, then rolled back
+}}
+
+__attribute__((noinline, annotate("{annotation}")))
+uint64_t obf_target(const V2* p, uint64_t n) {{
+    P2 r = vec_agg_ret(p, (int64_t)n);   // Case-3 trampoline (skipped callee)
+    uint64_t h = (uint64_t)r.a * 3 + (uint64_t)r.b;
+    h = __builtin_rotateleft64(h, (uint32_t)(n & 63));
+    h ^= (uint64_t)(r.a >> 7);
+    return h;
+}}
+
+int main(int argc, char** argv) {{
+    uint64_t n = (argc > 1) ? strtoull(argv[1], 0, 0) : 0x9E3779B97F4A7C15ULL;
+    V2 v = {{ (int64_t)n, (int64_t)(n >> 32) }};
+    uint64_t r = obf_target(&v, n);
+    printf("R=%llu\n", (unsigned long long)r);
+    return (int)(r & 0xFFu);
+}}

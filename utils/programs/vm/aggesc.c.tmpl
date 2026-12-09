@@ -1,0 +1,51 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+// Aggregate-normalisation pre-validation regression net for the vm pass
+// (docs/VM_RUST_PLAN.md §8.5 defect (4) family -- the safe-skip contract):
+// normalizeAggregates must never leave a half-rewritten body behind. Pre-fix,
+// a mid-Phase-B bail (here: the INDIRECT aggregate-return call `fp(n)` --
+// Case-3 cannot trampoline a call with no Constant callee) left the Case-3
+// trampoline of the earlier direct call (`bump`) installed while the original
+// call survived -- erasure only happens in Phase C, which never ran. The
+// safe-skipped function then executed bump TWICE (trampoline + surviving
+// original), doubling its side effect. checkAggReprs() validates the whole
+// request closure BEFORE any rewrite, so the failure is a clean skip over a
+// byte-identical body: bump runs exactly as many times as the source says.
+//
+// The vm pass is annotation-gated, so obf_target carries the annotation; the
+// callee bump stays native (the trampoline wraps it either way -- the aggcc
+// pattern). Observable: the global `sink` counts bump() executions; the
+// differential-output gate compares against the reference build, and the
+// vm_agg_tramp_absent gate proves no trampoline survived a half-run rewrite
+// (the pre-fix build created @__obf_vm_tramp_bump before bailing).
+
+typedef struct {{ int64_t a; int64_t b; }} P2;
+
+static int64_t sink = 0;
+
+__attribute__((noinline))
+static P2 bump(int64_t x) {{
+    P2 p;
+    p.a = x + 1;
+    p.b = x + 2;
+    sink += x;                 // side effect: double execution is observable
+    return p;
+}}
+
+__attribute__((noinline, annotate("{annotation}")))
+uint64_t obf_target(int64_t n, P2 (*fp)(int64_t)) {{
+    P2 r1 = bump(n);
+    uint64_t h1 = (uint64_t)r1.a;   // EV on a direct aggregate call -- rewritten first
+    P2 r2 = fp(n);                  // INDIRECT aggregate-return call -- validation bails
+    uint64_t h2 = (uint64_t)r2.b;
+    return h1 + h2 + (uint64_t)sink;
+}}
+
+int main(int argc, char** argv) {{
+    int64_t n = (argc > 1) ? atoll(argv[1]) : 7;
+    uint64_t r = obf_target(n, bump);
+    printf("R=%llu S=%lld\n", (unsigned long long)r, (long long)sink);
+    return (int)(r & 0xFFu);
+}}

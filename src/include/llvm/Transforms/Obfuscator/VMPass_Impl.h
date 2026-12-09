@@ -89,19 +89,12 @@ namespace llvm {
 			if (R)*R << "too many blocks(" << FOC.NumNormalBlocks << ">" << Cfg.maxBlocks << ")";
 			return false;
 		}
-		// Multi-value-return functions are unsafe: computeReturnInfo()/buildWrapper()
-		// read the return value from ONE fixed register-file slot (the first
-		// ReturnInst's), so any function with >1 value-returning ret can miscompute
-		// on non-first return paths. Bail conservatively.
-		{
-			unsigned ValueReturns = 0;
-			for (BasicBlock& BB : F) {
-				if (!llvm::obf::hasTerminatorCompat(&BB)) continue;
-				if (auto* RI = dyn_cast<ReturnInst>(BB.getTerminator()))
-					if (RI->getReturnValue()) ++ValueReturns;
-			}
-			if (ValueReturns > 1) { if (R) *R << "multi-value-return"; return false; }
-		}
+		// Multi-value-return functions used to be rejected here: the wrapper
+		// reads the return value from ONE fixed register-file slot (the first
+		// ReturnInst's). VMImpl::run() now consolidates every value-returning
+		// site into a single synthetic return block + PHI BEFORE demotion
+		// (consolidateReturnBlocks), so >1 ret sites are handled and this
+		// check is gone. Aggregate returns ride the AggRetPregSlot path.
 		return true;
 	}
 
@@ -265,7 +258,11 @@ namespace llvm {
 			AllocaInst* EngineJunk = nullptr; // [NJunk x i32] private sink for decoy stores
 
 			SmallVector<FunctionType*, 16> SharedFTys;
-			DenseMap<FunctionType*, uint8_t> FTyToIdx;
+			// u16 indices: a module-wide engine registry that outgrew 255
+			// distinct call signatures wrapped silently under u8 and
+			// mis-marshalled calls (VM_RUST_PLAN.md §8.5 latent finding).
+			// The cap guard in VMImpl::run() keeps the registry <= 65536.
+			DenseMap<FunctionType*, uint16_t> FTyToIdx;
 
 			struct CallSwitchInfo {
 				SwitchInst* SW = nullptr;
@@ -390,7 +387,7 @@ namespace llvm {
 		BasicBlock* Entry = nullptr, * Dispatch = nullptr, * ExitBB = nullptr;
 
 		GlobalVariable* GVBytecode = nullptr, * GVBytecodeRT = nullptr, * GVHandlers = nullptr, * GVCallees = nullptr;
-		// parallel [C x i8] table -- callee slot -> index into UniqueFTys.
+		// parallel [C x i16] table -- callee slot -> index into UniqueFTys.
 		GlobalVariable* GVFTyIndices = nullptr;
 		// unique FunctionType* list built by buildCalleeGlobal(), consumed by buildCall2().
 		SmallVector<FunctionType*, 8> UniqueFTys;
@@ -470,6 +467,108 @@ namespace llvm {
 		// return value info for thin wrapper
 		int       WrapRetSlot = -1;       // register file slot of return value (-1 = void)
 		VMEngine::RetKind2 WrapRetKind = VMEngine::RK2_VOID;
+
+		// ── Phase 1: aggregate scalarisation (VMPass_AggNorm.cpp) ──────────
+		// Aggregate SSA value -> its representation: a ptr Value (entry alloca
+		// built by the normaliser, a GEP result, a demoted-PHI alloca, or the
+		// Argument itself for aggregate parameters). The emitter's Pass 1 gives
+		// every representation a preg slot; the wrapper preloads aggregate
+		// arguments into re-created allocas and reads aggregate returns back
+		// through the preg slot recorded in AggRetPregSlot.
+		DenseMap<Value*, Value*> AggReprs;
+		int AggRetPregSlot = -1;          // preg slot of the aggregate return representation
+		SmallVector<Instruction*, 16> DeadAggInsns;  // rewritten aggregate insns (erased when user-less)
+		unsigned AggConstCounter = 0;                 // unique names for constant-aggregate globals
+
+		// Aggregate-return swap journal. The AggRets loop rewrites every
+		// aggregate `ret` operand to an undef placeholder (the representation
+		// the emitter reads back through AggRetPregSlot); the original value
+		// then dies user-less and Phase C erases it. If emission or verification
+		// fails AFTER that, the function safe-skips and runs natively -- with
+		// `ret undef` it would return garbage (measured: hashbrown's
+		// capacity_to_buckets fed undef bucket counts into the growth
+		// computation -> "Hash table capacity overflow" panic on the first
+		// insert; docs/VM_RUST_PLAN.md §8.5 defect (4)). Each swap is recorded
+		// here so rollbackAggRets() can restore a faithful value on every
+		// post-normalisation failure path: the representation alloca/global
+		// holds the same bits the original value had (the leaf copies are part
+		// of the body and execute natively too), so a load off it IS the
+		// original aggregate value.
+		struct AggRetSwap {
+			ReturnInst* RI;
+			Value* Repr;
+			Type* Ty;
+		};
+		SmallVector<AggRetSwap, 4> AggRetSwaps;
+		void rollbackAggRets();
+
+		// Pre-validation for normalizeAggregates: mirrors every failure mode of
+		// getOrCreateAggRepr (leaf types, value kinds, paths, indirect/vararg
+		// aggregate calls, volatile/atomic loads) over the full request closure
+		// BEFORE any rewrite touches the IR, so a function that cannot be
+		// normalised is left byte-identical. Without it, a mid-Phase-B bail
+		// leaves the Case-3 trampoline in place while the original call survives
+		// (erasure only happens in Phase C) -- the skipped native function then
+		// executes the callee TWICE. The user-graph escape check
+		// (usersRewriteSafe) additionally rejects aggregate-returning calls
+		// whose results escape into contexts the normaliser never rewrites (call
+		// args, unsupported users), for the same double-execution reason.
+		DenseSet<Value*> AggReprRequested;   // values getOrCreateAggRepr will be called on
+		bool checkAggReprs();
+		bool checkReprRecursive(Value* V);
+		bool usersRewriteSafe(Value* V);
+
+		void consolidateReturnBlocks();
+		bool normalizeAggregates();
+		// Vector-instruction desugars (item 2 / F12): checkVectorDesugars()
+		// validates every vector-related instruction in the function before
+		// any rewrite (safe-skip contract); desugarExtractElements() then
+		// eagerly rewrites extractelement into GEP(lane-offset) + scalar leaf
+		// load off the operand's representation. insertelement and the other
+		// lane-wise shapes (shufflevector / bitcast / select / binops /
+		// compares / vector casts) are getOrCreateAggRepr cases mirroring the
+		// same validation. NOTE: LLVM 23 rejects insertvalue/extractvalue on
+		// vector types, so the desugars bind lanes directly -- no IV/EV
+		// replacement is possible.
+		bool checkVectorDesugars();
+		bool desugarExtractElements();
+		// Route calls whose callee carries ABI-critical parameter attributes
+		// (sret/byval/inreg/...) through a forwarding trampoline. The engine
+		// marshals calls through a runtime-loaded callee pointer with a uniform
+		// attribute-free parameter list, so it cannot reproduce those ABIs;
+		// a trampoline calls the callee as a direct Function*, where the
+		// backend reads the declaration's attributes. Returns false to
+		// safe-skip the function when a call site cannot be rewritten.
+		bool trampolineCCAttrCalls();
+		// Route variadic call sites through a forwarding trampoline. The
+		// engine's uniform marshalling registers every call argument as a
+		// FIXED parameter of the indirect call type, so the backend never
+		// treats any argument as variadic -- on targets whose va_arg
+		// convention needs the CALLER to spill vararg-typed arguments
+		// (measured: AArch64-Darwin, where clang spills varargs to the stack
+		// at direct variadic call sites) the callee reads an unsaved area and
+		// returns garbage. A trampoline whose body calls the callee as a
+		// direct Function* with the callee's declared (variadic) type lets
+		// the backend apply the target convention itself. Returns false to
+		// safe-skip the function when a call site cannot be rewritten.
+		bool trampolineVarargCalls();
+		Value* getOrCreateAggRepr(Value* AggV);
+		Function* getOrBuildAggTrampoline(Function* Callee);
+		Function* getOrBuildFwdTrampoline(Function* Callee);
+		Function* getOrBuildVarargTrampoline(Function* Callee, CallInst* Site);
+		AllocaInst* createEntryAlloca(Type* T, const Twine& N);
+		static bool isSupportedAggType(Type* T);
+		void flattenAggLeaves(Type* T, uint64_t Off,
+			SmallVectorImpl<std::pair<uint64_t, Type*>>& Out);
+		bool aggFieldOffset(Type* T, ArrayRef<unsigned> Idxs, uint64_t& Off, Type*& Final);
+		bool foldGepOffset(GetElementPtrInst* G, uint64_t& Off);
+		Value* loadAggLeaf(Value* GepPtr, Type* LeafTy, Instruction* At);
+		void storeAggLeaf(Value* Val, Value* GepPtr, Type* LeafTy, Instruction* At);
+		void leafCopyAgg(Value* SrcRepr, Value* DstPtr, Type* AggTy, Instruction* At);
+		void zeroFillAgg(Value* DstPtr, Type* AggTy, Instruction* At);
+		void failAgg(const std::string& Why) {
+			if (FailReason.empty()) FailReason = Why;
+		}
 
 
 		BasicBlock* OpcBB[OP_COUNT][kMaxHandlerVariants] = {};

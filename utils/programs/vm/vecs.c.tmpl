@@ -1,0 +1,67 @@
+// item-2 vector-instruction desugar coverage (F12, docs/VM.md "Aggregate
+// support on Rust-fronted IR"). clang -O0 keeps every vector local in an
+// alloca and emits real vector IR for the vector_size extensions:
+// add/shl/xor/and <4 x i32>, shufflevector, sitofp/fptosi convertvector
+// round trips, vector loads/stores, a loop-carried <4 x i32> phi, and
+// <4 x i32>-returning helpers (the case-3 sret trampoline path). Lane
+// extraction is not expressible in C, so the result folds through a 16-byte
+// memcpy to int32_t slots. insertelement/extractelement, i1 mask vectors and
+// vector-condition selects are covered by the hand-written IR probe
+// (utils/programs/vm/vec_ir_probe.ll, run via scripts/vm-probe.sh --probe-v).
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef int32_t v4si __attribute__((vector_size(16)));
+typedef float   v4f  __attribute__((vector_size(16)));
+
+static __attribute__((noinline))
+v4si vloop(const int32_t* p, int n) {{
+    v4si acc = (v4si){{0, 0, 0, 0}};
+    for (int i = 0; i < n; i++) {{
+        v4si v = ((const v4si*)p)[i];
+        acc = acc + v;
+        acc = acc ^ (acc << (v4si){{1, 1, 1, 1}});
+    }}
+    return acc;
+}}
+
+static __attribute__((noinline))
+v4si vsel(int32_t c, v4si a, v4si b) {{
+    return c ? a : b;
+}}
+
+static __attribute__((noinline))
+v4si vshuf(v4si a, v4si b) {{
+    return __builtin_shufflevector(a, b, 3, 2, 0, 1);
+}}
+
+__attribute__((noinline, annotate("{annotation}")))
+uint32_t obf_target(const int32_t* p, uint32_t x) {{
+    v4si a = ((const v4si*)p)[0];
+    v4si b = ((const v4si*)p)[1];
+    v4si s = vloop(p, 3);
+    v4si m = vsel((int32_t)x, a, b);
+    v4si h = vshuf(a, b);
+    v4f f = __builtin_convertvector(m, v4f);
+    v4f g = f * (v4f){{1.5f, 2.5f, 3.5f, 4.5f}};
+    v4si back = __builtin_convertvector(g, v4si);
+    v4si r = (s + m) ^ (h & back);
+    int32_t out[4];
+    __builtin_memcpy(out, &r, 16);
+    return (uint32_t)out[0] ^ ((uint32_t)out[1] << 8)
+         ^ ((uint32_t)out[2] << 16) ^ (uint32_t)out[3];
+}}
+
+int main(int argc, char** argv) {{
+    // 16 slots: vloop(p, 3) reads three <4 x i32> = 12 int32s -- a shorter
+    // buffer makes the read run off the end and the base/obf binaries then
+    // diverge on unrelated stack garbage (this exact trap cost a debugging
+    // cycle; keep n*4 <= sizeof(buf)).
+    int32_t buf[16] = {{111, 222, -33, 4444, 5, 66, -777, 8888,
+                        9, 10, 11, 12, -13, 14, 15, 16}};
+    uint32_t x = (argc > 1) ? (uint32_t)strtoul(argv[1], 0, 0) : 7u;
+    uint32_t r = obf_target(buf, x);
+    printf("R=%u\n", r);
+    return (int)(r & 0xFF);
+}}

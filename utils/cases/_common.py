@@ -438,6 +438,71 @@ def render_vm_v7_call_i64_ret_program(annotation: str) -> str:
     return programs.render("vm.call_i64_ret", annotation=annotation)
 
 
+def render_vm_v7_aggr_program(annotation: str) -> str:
+    return programs.render("vm.aggr", annotation=annotation)
+
+
+def render_vm_v7_aggcc_program(annotation: str) -> str:
+    # Calling-convention attribute coverage: >16-byte aggregate returns/params
+    # (the sret shape) that the 16-byte vm.aggr struct never produces. See the
+    # header comment in utils/programs/vm/aggcc.c.tmpl.
+    return programs.render("vm.aggcc", annotation=annotation)
+
+
+def render_vm_v7_aggret_program(annotation: str) -> str:
+    # Aggregate-return rollback coverage (§8.5 defect (4)): a skipped
+    # function with an aggregate return must hand back real values, not the
+    # undef placeholder the normaliser swapped in. See the header comment in
+    # utils/programs/vm/aggret.c.tmpl.
+    return programs.render("vm.aggret", annotation=annotation)
+
+
+def render_vm_v7_aggesc_program(annotation: str) -> str:
+    # Aggregate-normalisation clean-skip coverage: a function whose aggregates
+    # cannot all be represented must be left byte-identical (no half-run
+    # rewrites, no doubly executed side effects). See the header comment in
+    # utils/programs/vm/aggesc.c.tmpl.
+    return programs.render("vm.aggesc", annotation=annotation)
+
+
+def render_vm_v7_bools_program(annotation: str) -> str:
+    return programs.render("vm.bools", annotation=annotation)
+
+
+def render_vm_v7_vecs_program(annotation: str) -> str:
+    # item-2 / F12 vector-instruction desugar coverage: clang -O0 vector_size
+    # extensions emit add/shl/xor/and <4 x i32>, shufflevector, convertvector
+    # round trips, vector loads/stores, a loop-carried vector phi and
+    # <4 x i32>-returning helpers (case-3 sret trampolines). See the header
+    # comment in utils/programs/vm/vecs.c.tmpl; the hand-written IR probe
+    # utils/programs/vm/vec_ir_probe.ll covers the C-inexpressible shapes
+    # (insertelement/extractelement, i1 masks, vector-condition selects).
+    return programs.render("vm.vecs", annotation=annotation)
+
+
+def render_vm_v7_pressure_program(annotation: str) -> str:
+    # F11 stress: three 100-add chains -- one per if/else branch path plus a
+    # straight-line tail -- so the value count blows past the 250-slot
+    # register-file cap while liveness stays shallow. Constants cycle through
+    # 1..7 so the constant pool stays small. Exercises the block-local
+    # envelope path, cross-block slot reuse and the cross-block Union path
+    # (branch-carried values + reused constants).
+    def chain(indent: str, start: int) -> str:
+        return "\n".join(
+            "{}s = s + {}u;".format(indent, (start + i) % 7 + 1)
+            for i in range(100)
+        )
+    body = (
+        "    if (x & 1) {\n"
+        + chain("        ", 0)
+        + "\n    } else {\n"
+        + chain("        ", 3)
+        + "\n    }\n"
+        + chain("    ", 1)
+    )
+    return programs.render("vm.pressure", annotation=annotation, body=body)
+
+
 def render_vm_v7_multi_function_program(annotation: str) -> str:
     return programs.render("vm.multi_function", annotation=annotation)
 

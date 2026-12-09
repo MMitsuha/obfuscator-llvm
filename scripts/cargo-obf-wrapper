@@ -38,6 +38,16 @@ Environment:
                          or the legacy knobs:
                            LLM_OBF_CARGO_OPTS='-bcf_prob=80 -split_num=4'
                          See docs/USER.md for every knob.
+  LLVM_OBF_CARGO_RUSTC_OPTS
+                        extra raw rustc arguments appended to the IR-emission
+                        and shim-link invocations of obfuscated binary crates
+                        only (shlex-split). Typical use:
+                           LLVM_OBF_CARGO_RUSTC_OPTS='-C panic=abort'
+                        the vm pass rejects functions with invoke/landingpad
+                        edges; rustc's default unwind strategy puts those in
+                        every function that can panic, so without abort-based
+                        panics vm virtualises little in real programs. See
+                        docs/VM_RUST_PLAN.md.
   LLVM_OBF_CARGO_DISABLE set to 1 to pass everything through
   LLVM_OBF_CARGO_ONLY    comma separated crate names to obfuscate (default: all bin crates)
   LLVM_OBF_SEED          forwarded to opt for reproducible output
@@ -67,6 +77,14 @@ PASSES = os.environ.get(
 # after -load-pass-plugin so the plugin's own cl::opts are registered before
 # they are parsed.
 EXTRA_OPTS = shlex.split(os.environ.get("LLVM_OBF_CARGO_OPTS", ""))
+# Extra raw rustc arguments appended to BOTH the IR-emission invocation and the
+# shim link invocation (but never to dependency/proc-macro/build-script builds,
+# which the wrapper passes straight through). This is how you set e.g.
+# `-C panic=abort` for the obfuscated crate only -- the vm pass rejects any
+# function containing invoke/landingpad edges, and rustc's default unwind
+# strategy puts them in every function that can panic. shlex-split, same
+# quoting rules as LLVM_OBF_CARGO_OPTS.
+RUSTC_OPTS = shlex.split(os.environ.get("LLVM_OBF_CARGO_RUSTC_OPTS", ""))
 ONLY = {
     n.strip()
     for n in os.environ.get("LLVM_OBF_CARGO_ONLY", "").split(",")
@@ -388,6 +406,7 @@ def obfuscate(rustc, inv, args):
                    "--out-dir=" + work]
         if inv.edition:
             ir_cmd.append("--edition=" + inv.edition)
+        ir_cmd += RUSTC_OPTS
         ir_cmd.append(lib_src)
         if run(ir_cmd) != 0:
             log("IR emission failed")
@@ -454,6 +473,7 @@ def obfuscate(rustc, inv, args):
         link_cmd = [rustc] + filter_for_ir(args)
         if inv.edition:
             link_cmd.append("--edition=" + inv.edition)
+        link_cmd += RUSTC_OPTS
         link_cmd += [shim, "-L", work, "-l", "static=cargo_obf", "-o", bin_name]
         if run(link_cmd) != 0:
             log("shim link failed")
