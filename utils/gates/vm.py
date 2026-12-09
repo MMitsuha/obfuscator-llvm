@@ -706,12 +706,13 @@ def vm_vararg_tramp_present(ir: str) -> Optional[str]:
 def vm_vec_desugar_present(ir: str) -> Optional[str]:
     # item-2 / F12 vector desugars: lane-wise rebuilds allocate representation
     # allocas named vec.shl (shufflevector), vec.bin (binops), vec.ins
-    # (insertelement), vec.sel / vec.cmp / vec.cast / vec.bc, and desugared
-    # extractelements leave ve.g byte-offset GEPs behind. Presence proves the
+    # (insertelement), vec.sel / vec.cmp / vec.cast / vec.bc, desugared
+    # extractelements leave ve.g byte-offset GEPs behind, and desugared
+    # vector->scalar bitcasts leave vs.bc byte-offset GEPs. Presence proves the
     # vector path actually fired in this build (paired with the
     # differential-output correctness gate every case carries).
-    if not re.search(r"%(vec\.(shl|bin|ins|sel|cmp|cast|bc)|ve\.g)\b", ir):
-        return "no vector desugar artifacts (vec.*/ve.g) — F12 vector path not exercised"
+    if not re.search(r"%(vec\.(shl|bin|ins|sel|cmp|cast|bc)|ve\.g|vs\.bc)\b", ir):
+        return "no vector desugar artifacts (vec.*/ve.g/vs.bc) — F12 vector path not exercised"
     return None
 
 

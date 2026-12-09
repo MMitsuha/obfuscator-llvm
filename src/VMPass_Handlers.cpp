@@ -121,10 +121,10 @@ void VMImpl::buildHandlersIntArith() {
 
 
 			// Default implements BS_ADD (matches previous select-chain fallback)
-			SwitchInst* SW = B.CreateSwitch(Sub, DefBB, 12);
+			SwitchInst* SW = B.CreateSwitch(Sub, DefBB, 18);
 
 			IRBuilder<> BM(MergeBB);
-			auto* Phi = BM.CreatePHI(I32Ty, 13, "vm.bo.r");
+			auto* Phi = BM.CreatePHI(I32Ty, 19, "vm.bo.r");
 			stVR(BM, Dst, Phi);
 			nextInsn(BM);
 
@@ -156,6 +156,15 @@ void VMImpl::buildHandlersIntArith() {
 			addCase(BS_UDIV, "vm.bo.udiv", [&](IRBuilder<>& BC) { return BC.CreateUDiv(AV, BV, "vm.udiv"); });
 			addCase(BS_SREM, "vm.bo.srem", [&](IRBuilder<>& BC) { return BC.CreateSRem(AV, BV, "vm.srem"); });
 			addCase(BS_UREM, "vm.bo.urem", [&](IRBuilder<>& BC) { return BC.CreateURem(AV, BV, "vm.urem"); });
+			// Narrow (i8/i16) add/sub/mul: operands arrive canonical 0-255 /
+			// 0-65535 (masked at production), so the i32-width result's low
+			// bits are exact; mask back to the source width to stay canonical.
+			addCase(BS_ADD8, "vm.bo.add8", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateAdd(AV, BV, "vm.add8"), BC.getInt32(0xFF), "vm.m8"); });
+			addCase(BS_SUB8, "vm.bo.sub8", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateSub(AV, BV, "vm.sub8"), BC.getInt32(0xFF), "vm.m8"); });
+			addCase(BS_MUL8, "vm.bo.mul8", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateMul(AV, BV, "vm.mul8"), BC.getInt32(0xFF), "vm.m8"); });
+			addCase(BS_ADD16, "vm.bo.add16", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateAdd(AV, BV, "vm.add16"), BC.getInt32(0xFFFF), "vm.m16"); });
+			addCase(BS_SUB16, "vm.bo.sub16", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateSub(AV, BV, "vm.sub16"), BC.getInt32(0xFFFF), "vm.m16"); });
+			addCase(BS_MUL16, "vm.bo.mul16", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateMul(AV, BV, "vm.mul16"), BC.getInt32(0xFFFF), "vm.m16"); });
 		}
 	}
 

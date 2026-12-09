@@ -59,6 +59,10 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 		// call returns zext+mask, args zext -- canonicalises), so and/or/xor
 		// at i32 width are exact i1/i8/i16 semantics (rustc emits
 		// `xor i1 %b, true` for `!b`, `and i8 %x, 31` in str/search glue).
+		// Narrow (i8/i16) add/sub/mul ride the same bank: canonical operands
+		// plus a mask-at-production inside the handler give exact
+		// two's-complement low bits (BS_ADD8..BS_MUL16); nsw/nuw are dropped
+		// (an overflowed native add is poison anyway, the VM wraps).
 		// Shifts/div on narrow widths are left unsupported (shift amounts and
 		// carry/poison semantics would not survive i32-width execution).
 		if (Ty->isIntegerTy() &&
@@ -67,6 +71,11 @@ uint32_t BytecodeEmitter::isize(Instruction* I) {
 			 Ty->getIntegerBitWidth() == 16) &&
 			(Op == Instruction::And || Op == Instruction::Or ||
 			 Op == Instruction::Xor)) return 5;
+		if (Ty->isIntegerTy() &&
+			(Ty->getIntegerBitWidth() == 8 ||
+			 Ty->getIntegerBitWidth() == 16) &&
+			(Op == Instruction::Add || Op == Instruction::Sub ||
+			 Op == Instruction::Mul)) return 5;
 		markUnsupported(I); return 0;
 	}
 	// float binary ops
@@ -918,6 +927,8 @@ void BytecodeEmitter::emit(Instruction* I) {
 		Op == Instruction::SRem || Op == Instruction::URem) {
 		// Narrow logic ops (i1/i8/i16 and/or/xor) ride the i32 bank -- see
 		// isize(); canonicalisation makes them exact, results stay canonical.
+		// Narrow (i8/i16) add/sub/mul ride it too, via width-specific subop
+		// kinds whose handler masks the result back to the source width.
 		const bool IsNarrowLogic =
 			(Op == Instruction::And || Op == Instruction::Or ||
 			 Op == Instruction::Xor) &&
@@ -925,7 +936,13 @@ void BytecodeEmitter::emit(Instruction* I) {
 			(Ty->getIntegerBitWidth() == 1 ||
 			 Ty->getIntegerBitWidth() == 8 ||
 			 Ty->getIntegerBitWidth() == 16);
-		if (!(Ty->isIntegerTy(32) || Ty->isIntegerTy(64) || IsNarrowLogic)) {
+		const bool IsNarrowArith =
+			(Op == Instruction::Add || Op == Instruction::Sub ||
+			 Op == Instruction::Mul) &&
+			Ty->isIntegerTy() &&
+			(Ty->getIntegerBitWidth() == 8 ||
+			 Ty->getIntegerBitWidth() == 16);
+		if (!(Ty->isIntegerTy(32) || Ty->isIntegerTy(64) || IsNarrowLogic || IsNarrowArith)) {
 			markUnsupported(I); return;
 		}
 		const bool Is64 = Ty->isIntegerTy(64);
@@ -942,6 +959,17 @@ void BytecodeEmitter::emit(Instruction* I) {
 			{
 				Sub = SL[i]; break;
 			}
+		}
+		if (IsNarrowArith) {
+			// Re-map to the width-specific kind; the OL/SL tables above still
+			// give the op's base slot (Add/Sub/Mul -> 0/1/2), so index into
+			// the narrow block directly.
+			unsigned NarrowBase = (Op == Instruction::Add) ? BS_ADD8
+							 : (Op == Instruction::Sub) ? BS_SUB8
+							 : BS_MUL8;
+			Sub = (Ty->getIntegerBitWidth() == 16)
+				? (BinSubop)(NarrowBase + 3)   // BS_ADD8..BS_MUL16 layout
+				: (BinSubop)NarrowBase;
 		}
 
 		bop(Is64 ? OP_BINOP64 : OP_BINOP);

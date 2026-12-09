@@ -163,6 +163,15 @@ namespace llvm {
 		BS_ADD = 0, BS_SUB = 1, BS_MUL = 2, BS_AND = 3,
 		BS_OR = 4, BS_XOR = 5, BS_SHL = 6, BS_LSHR = 7, BS_ASHR = 8,
 		BS_SDIV = 9, BS_UDIV = 10, BS_SREM = 11, BS_UREM = 12,
+		// Narrow (i8/i16) add/sub/mul ride the i32 register file like the
+		// narrow logic ops above: operands are canonical 0-255 / 0-65535 and
+		// the handler masks the result back to the source width, so the low
+		// bits are exact two's-complement arithmetic (nsw/nuw are dropped --
+		// an overflowed native add is poison anyway, the VM wraps). Narrow
+		// shifts/div remain unsupported (shift amounts, carry/poison
+		// semantics would not survive i32-width execution).
+		BS_ADD8 = 13, BS_SUB8 = 14, BS_MUL8 = 15,
+		BS_ADD16 = 16, BS_SUB16 = 17, BS_MUL16 = 18,
 	};
 
 	// ============================================================================
@@ -359,7 +368,7 @@ namespace llvm {
 	// ============================================================================
 
 	struct ISAEnc {
-		static constexpr unsigned kNumBinSubop  = 13;  // BS_ADD .. BS_UREM
+		static constexpr unsigned kNumBinSubop  = 19;  // BS_ADD .. BS_MUL16
 		static constexpr unsigned kNumCastKind  = 8;   // CK_ZEXT1 .. CK_TRUNC16
 		static constexpr unsigned kNumFBinSubop = 5;   // FBS_FADD .. FBS_FREM
 

@@ -858,13 +858,27 @@ Value* VMImpl::getOrCreateAggRepr(Value* AggV) {
 		return DRepr;
 	}
 	if (auto* BC = dyn_cast<BitCastInst>(AggV)) {
-		// vecAgg -> vecAgg, equal size, supported leaves (validated): a
-		// byte-level reinterpretation is exactly leafCopyAgg over the
-		// destination's leaf layout.
-		Value* SRepr = getOrCreateAggRepr(BC->getOperand(0));
-		if (!SRepr) return nullptr;
+		// Validated by checkVectorDesugars(): vector <-> vector (equal size)
+		// or vector <-> scalar (equal DL size, scalar in the emitter's
+		// domain). Both directions are byte-level rewrites: leafCopyAgg over
+		// the destination's leaf layout. The vec->scalar direction never
+		// reaches here (desugarScalarResultBitcasts rewrites it eagerly into
+		// a leaf load); this case handles vector results, including the
+		// scalar->vec direction whose source must first be materialised into
+		// a temporary entry alloca (getOrCreateAggRepr returns scalar values
+		// as-is, and leafCopyAgg needs a GEP-able pointer).
+		Value* S = BC->getOperand(0);
 		AllocaInst* DRepr = createEntryAlloca(BC->getType(), "vec.bc");
-		leafCopyAgg(SRepr, DRepr, BC->getType(), BC);
+		if (isVecAggType(S->getType())) {
+			Value* SRepr = getOrCreateAggRepr(S);
+			if (!SRepr) return nullptr;
+			leafCopyAgg(SRepr, DRepr, BC->getType(), BC);
+		} else {
+			AllocaInst* STmp = createEntryAlloca(S->getType(), "vec.bc.s");
+			IRBuilder<> BB(BC);
+			BB.CreateStore(S, STmp);
+			leafCopyAgg(STmp, DRepr, BC->getType(), BC);
+		}
 		AggReprs[BC] = DRepr;
 		DeadAggInsns.push_back(BC);
 		return DRepr;
@@ -1177,6 +1191,12 @@ bool VMImpl::usersRewriteSafe(Value* V) {
 			// getOrCreateAggRepr recursion, then is erased; always a safe
 			// user.
 			if (isa<ExtractElementInst>(U)) continue;
+			// Vector -> scalar bitcast: eagerly rewritten
+			// (desugarScalarResultBitcasts) -- same contract as
+			// extractelement. (A BitCastInst user of a vecAgg W with a
+			// non-vector result is necessarily this shape; scalar -> scalar
+			// bitcasts never have W as an operand, since W is a repr root.)
+			if (isa<BitCastInst>(U) && !isVecAggType(U->getType())) continue;
 			// Vector lane-wise desugar users (item 2): consume W only through
 			// the getOrCreateAggRepr recursion, and are erased with their
 			// consumers -- safe iff themselves requested (their own users are
@@ -1209,6 +1229,17 @@ bool VMImpl::checkAggReprs() {
 			// (and the phase-2 escape check for trampolined calls) sees it.
 			if (auto* EE = dyn_cast<ExtractElementInst>(&I)) {
 				if (!checkReprRecursive(EE->getOperand(0))) return false;
+				continue;
+			}
+			if (auto* BC = dyn_cast<BitCastInst>(&I)) {
+				// Vector -> scalar bitcast: its result is a scalar leaf (never
+				// a repr root), but desugarScalarResultBitcasts() binds its
+				// operand's representation -- pre-validate that operand so the
+				// closure (and the phase-2 escape check for trampolined
+				// calls) sees it. Scalar -> vector bitcasts are repr roots
+				// reached through the normal root walk (5b's CastInst case).
+				if (isVecAggType(BC->getOperand(0)->getType()))
+					if (!checkReprRecursive(BC->getOperand(0))) return false;
 				continue;
 			}
 			if (auto* EV = dyn_cast<ExtractValueInst>(&I)) {
@@ -1270,6 +1301,23 @@ void VMImpl::rollbackAggRets() {
 	AggRetSwaps.clear();
 }
 
+// See the declaration in VMPass_Impl.h: every post-normalisation failure path
+// that keeps the function native calls this after rollbackAggRets(), so an
+// aggregate argument's representation alloca (empty until the wrapper fills
+// it) holds the incoming argument's bits for the body's native leaf reads.
+void VMImpl::fillAggArgReprsNatively() {
+	for (const auto& D : E.AggArgAllocas) {
+		if (!D.BodyAlloca || !D.Arg) continue;
+		// Insert right after the representation alloca. createEntryAlloca
+		// keeps allocas in the entry alloca prefix, so this position dominates
+		// every use of the alloca in the (native) body.
+		Instruction* Next = D.BodyAlloca->getNextNode();
+		IRBuilder<> B(D.BodyAlloca->getParent());
+		if (Next) B.SetInsertPoint(Next);
+		B.CreateStore(D.Arg, D.BodyAlloca, D.BodyAlloca);
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Main normalisation pass
 // ---------------------------------------------------------------------------
@@ -1288,6 +1336,10 @@ bool VMImpl::normalizeAggregates() {
 	if (!checkAggReprs()) return false;
 
 	if (!desugarExtractElements()) return false;
+
+	// Vector -> scalar bitcasts: same eager-rewrite contract as
+	// extractelement (validated above, pre-validated by checkAggReprs).
+	if (!desugarScalarResultBitcasts()) return false;
 
 	// Phase A: constant-fold struct-pointee GEPs into single-index i8
 	// byte-offset GEPs. The emitter's generic GEP encoding computes
@@ -1570,13 +1622,42 @@ bool VMImpl::checkVectorDesugars() {
 				Type* DTy = BC->getType();
 				bool SVec = isVecAggType(STy), DVec = isVecAggType(DTy);
 				if (!SVec && !DVec) continue;   // scalar bitcast: emitter's domain
-				if (!(SVec && DVec)) {
-					failAgg("vector-scalar bitcast (out of scope)"); return false;
+				const DataLayout& DL = M.getDataLayout();
+				if (SVec && DVec) {
+					// vecAgg -> vecAgg: byte-level reinterpretation (5b's
+					// leafCopyAgg), equal data-layout size required.
+					if (!isSupportedAggType(STy) || !isSupportedAggType(DTy)) {
+						failAgg("unsupported bitcast vector type"); return false;
+					}
+					if (DL.getTypeSizeInBits(STy) != DL.getTypeSizeInBits(DTy)) {
+						failAgg("bitcast size mismatch"); return false;
+					}
+					continue;
 				}
-				if (!isSupportedAggType(STy) || !isSupportedAggType(DTy)) {
+				// Vector <-> scalar (gap follow-up to item 2). A bitcast
+				// reinterprets the same bits, so both directions are exact
+				// byte-level moves provided the two sides agree on
+				// data-layout size and the scalar side sits in the emitter's
+				// scalar domain (ptr / f32 / f64 / 8-64-bit ints). The
+				// vec->scalar direction is eagerly desugared into a leaf load
+				// (desugarScalarResultBitcasts); the scalar->vec direction is
+				// a repr root rebuilt by 5b's temp-alloca path. i1-lane
+				// vectors are rejected downstream -- checkReprRecursive's
+				// bit-packed-layout check fires before any rewrite.
+				Type* VecSide  = SVec ? STy : DTy;
+				Type* ScalSide = SVec ? DTy : STy;
+				if (!isSupportedAggType(VecSide)) {
 					failAgg("unsupported bitcast vector type"); return false;
 				}
-				const DataLayout& DL = M.getDataLayout();
+				if (!(ScalSide->isPointerTy() || ScalSide->isFloatTy() ||
+				      ScalSide->isDoubleTy() ||
+				      (ScalSide->isIntegerTy() &&
+				       (ScalSide->getIntegerBitWidth() == 8 ||
+				        ScalSide->getIntegerBitWidth() == 16 ||
+				        ScalSide->getIntegerBitWidth() == 32 ||
+				        ScalSide->getIntegerBitWidth() == 64)))) {
+					failAgg("unsupported bitcast scalar side"); return false;
+				}
 				if (DL.getTypeSizeInBits(STy) != DL.getTypeSizeInBits(DTy)) {
 					failAgg("bitcast size mismatch"); return false;
 				}
@@ -1679,6 +1760,36 @@ bool VMImpl::desugarExtractElements() {
 		Value* L = loadAggLeaf(G, LeafTy, EE);
 		EE->replaceAllUsesWith(L);
 		EE->eraseFromParent();
+	}
+	return true;
+}
+
+// Vector -> scalar bitcasts (gap follow-up to item 2): eagerly rewrite each
+// into a byte-GEP + scalar leaf load off the operand's representation. The
+// bitcast's result is a scalar leaf (never a repr root); checkVectorDesugars()
+// validated the shape function-wide (equal DL size, scalar in the emitter's
+// domain) and checkAggReprs() phase 1's BC branch pre-validated the operand's
+// representation, so everything that could corrupt the safe-skip path stays
+// behind the pre-validation -- same contract as desugarExtractElements().
+bool VMImpl::desugarScalarResultBitcasts() {
+	SmallVector<BitCastInst*, 8> BCs;
+	for (BasicBlock& BB : F)
+		for (Instruction& I : BB)
+			if (auto* BC = dyn_cast<BitCastInst>(&I))
+				if (isVecAggType(BC->getOperand(0)->getType()) &&
+					!isVecAggType(BC->getType()))
+					BCs.push_back(BC);
+
+	for (BitCastInst* BC : BCs) {
+		Value* V = BC->getOperand(0);
+		Value* VRepr = getOrCreateAggRepr(V);
+		if (!VRepr) return false;   // failAgg already recorded the reason
+		Type* STy = BC->getType();
+		IRBuilder<> B(BC);
+		Value* G = B.CreateGEP(I8Ty, VRepr, B.getInt64(0), "vs.bc");
+		Value* L = loadAggLeaf(G, STy, BC);
+		BC->replaceAllUsesWith(L);
+		BC->eraseFromParent();
 	}
 	return true;
 }

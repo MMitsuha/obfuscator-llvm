@@ -808,3 +808,96 @@ Observation for a follow-up (not item 2 scope): Probe B release+abort's
 remaining fail is `add nsw i8` — narrow integer arithmetic (add/sub/mul on
 i8/i16) rides no bank today; §8.1 0.7 covered narrow LOGIC ops and compares
 only. One emitter tier away from closing, if a corpus ever demands it.
+
+### 8.9 Narrow arithmetic, vector↔scalar bitcasts, and two safe-skip holes, 2026-12-09
+
+The §8.8 follow-up observation (`add nsw i8` in Probe B release+abort) and the
+Probe A -O3 `vector-scalar bitcast (out of scope)` fails were the two exposed
+gaps; closing them surfaced two more safe-skip-contract holes that had to be
+fixed first or alongside. All four land together.
+
+**(A) Narrow (i8/i16) add/sub/mul — `BS_ADD8`..`BS_MUL16`.** §8.1 0.7 covered
+narrow LOGIC ops and compares on the i32 bank; arithmetic was never in scope
+(shift amounts and carry/poison semantics would not survive i32-width
+execution — shifts/div stay unsupported). add/sub/mul are different: every
+producer of a narrow value canonicalises it into the i32 file (loads zext,
+casts mask, call returns zext+mask, args zext), so an i32-width op is exact on
+the low bits. Six new BinSubop kinds (13..18, `kNumBinSubop` 13→19, the L2P
+permutation table adapts via its array size) mask the result back to
+`0xFF`/`0xFFFF` inside the OP_BINOP handler and its nested-VM mirror
+`__vm_h_binop` — `nsw`/`nuw` are dropped (an overflowed native add is poison
+anyway; the VM wraps deterministically, matching Rust's semantics). The
+emitter's `isize()`/`emit()` accept narrow add/sub/mul at widths 8/16 and map
+them to the width-specific kind. Verified: a hand-written differential
+(`add/sub/mul nsw` at both widths, wrap/compare/store/zext chains, nestedVM=1)
+— all parities OK, zero unsupported instructions.
+
+**(B) The narrow-signed-compare hole (pre-existing, exposed by A).** With A
+landed, a function that previously safe-skipped on an unsupported narrow
+arith could now virtualise — and a narrow *signed* compare (`icmp
+slt/sle/sgt/sge` on i8/i16) on a wrapped-negative value miscompiles: the
+operand sits in a canonical zero-extended slot (e.g. -5880 as i16 lives as
+59656), so a raw i32-width `slt` against 0 is false. The OP_ICMP comment
+already admitted "unsigned by construction, signed on non-negative values";
+A widened the exposure from theoretical to reachable. Fixed in `VMImpl::run`
+(pre-emission rewrite, independent of `aggregates`): every narrow signed icmp
+gets both operands sign-extended to i32 first (`OP_CAST` `CK_SEXT8/16` =
+`(X<<24)>>24` / `(X<<16)>>16`, exact on canonical slots), so the i32 compare
+sees true two's-complement order. Unsigned/equality narrow compares are exact
+as-is; vector compares ride the aggregate machinery. The inserted sexts are
+correct natively too, so a later safe-skip is unaffected.
+
+**(C) Vector↔scalar bitcasts.** `checkVectorDesugars`' BC branch rejected
+every vector↔scalar bitcast ("out of scope"); Probe A -O3's hashbrown
+`reserve_rehash` glue (`bitcast <8 x i8> %x to i64`, rustc str/search) safe-
+skipped on it. Relaxed to: equal data-layout size (LLVM requires this for any
+valid bitcast anyway) + scalar side in the emitter's domain
+(`ptr`/`f32`/`f64`/8-64-bit ints). Two directions, two mechanisms:
+- **vec→scalar** (scalar result, never a repr root): new eager pass
+  `desugarScalarResultBitcasts()` — `getOrCreateAggRepr(operand)` +
+  `GEP(i8, 0)` + `loadAggLeaf(scalarTy)` + RAUW + erase, mirroring
+  `desugarExtractElements()`. `checkAggReprs` phase 1 grew a BC branch that
+  pre-validates the operand (safe-skip contract), and `usersRewriteSafe` grew
+  the matching eager-user class (a trampolined aggregate-call result bitcast
+  to a scalar is a safe user).
+- **scalar→vec** (vector result, a repr root): 5b's bitcast case materialises
+  the scalar source into a temporary entry alloca (`getOrCreateAggRepr`
+  returns scalar values as-is, and `leafCopyAgg` needs a GEP-able pointer) and
+  leaf-copies its bytes into the destination layout.
+i1-lane vectors are rejected downstream by `checkReprRecursive`'s
+bit-packed-layout check, before any rewrite. Verified: an eight-shape
+differential (vec→i64, `<2 x i32>`→i64, i64→vec, roundtrip, →f64, loaded,
+shuffle-then-scalar, arith-then-scalar) — all parities OK; the i1-lane shape
+clean-skips with the recorded reason.
+
+**(D) The aggregate-argument safe-skip hole (pre-existing, found while
+designing C).** `getOrCreateAggRepr` case 1 gives each aggregate parameter an
+EMPTY entry alloca whose only fill is the wrapper's `AggArgDesc` preload — but
+a function that fails emission AFTER normalisation runs its (already-rewritten)
+body natively, so those leaf reads observed uninitialised stack memory.
+Minimal repro: a vector-argument function whose only other instruction is an
+emitter-rejected `call void asm` returned 224 instead of 22 (the argument's
+bits). Fixed with `fillAggArgReprsNatively()`: every post-normalisation
+failure path (normalisation bail, `E.run` failure, perFnEngine aggregate
+return, verify failure, FTy-registry overflow) now inserts
+`store %Arg, %Repr` right after the representation alloca (which
+`createEntryAlloca` keeps in the entry alloca prefix, so it dominates every
+use) before/alongside `rollbackAggRets()`. The virtualised success path is
+untouched (the wrapper still fills the preg slot). Same repro now returns 22.
+
+**Validation.** `rt_vm_v7_narith` suite case (C23 `_BitInt(8)`/`_BitInt(16)` —
+clang -O0 emits native-width nsw ops where C promotion would widen char
+arith to i32; narrow signed/unsigned compares, zext/trunc chains, narrow
+store/load locals, helper calls): PASS. `vec_ir_probe.ll` grew three
+bitcast shapes (19 accumulator steps, parity OK). The `vm` category suite
+(148 cases) re-run green. Probes re-run: see the table below.
+
+| probe | §8.8 state | after §8.9 |
+|---|---|---|
+| A -O0 unwind | 140 virt / 13 skip / 15 fail | unchanged — parity OK (`probe_a=5905973681`); the bitcast was never an -O0 blocker |
+| A -O0 panic=abort | 149 virt / 19 fail | unchanged — parity OK |
+| A -O3 panic=abort | 1 virt / 3 fail (2× vector-scalar bitcast + 1 demoted-phi load) | parity OK; the 2 bitcast fails are **gone** — those functions now fail on i1-lane vectors instead (they carry both; the bitcast is no longer the blocker) |
+| B release | 8 virt / 1 skip / 0 fail | unchanged |
+| B release+abort | 6 virt / 1 fail (`add nsw i8`) | **7 virt / 0 fail** — the `add nsw i8` fail cleared; the function virtualises |
+| B debug | 141 virt / 13 skip / 10 fail | 141 virt / 13 skip / 10 fail — the vector-scalar bitcast fail **cleared** (composition shifts to i1-lane + `<N x i8>` loads whose consumers are unbound contexts); parity via `verify-cargo.sh` (6/6, obfuscated == plain output) |
+| V vector-IR | 14 virt / 5 skip / 16 steps | **17 virt / 5 skip / 19 steps** — parity OK (rc=82); the +3 are the new bitcast shapes |

@@ -480,6 +480,15 @@ def render_vm_v7_vecs_program(annotation: str) -> str:
     return programs.render("vm.vecs", annotation=annotation)
 
 
+def render_vm_v7_narith_program(annotation: str) -> str:
+    # Narrow (i8/i16) add/sub/mul coverage (gap follow-up to item 2): C23
+    # _BitInt(8)/_BitInt(16) emit native-width add/sub/mul nsw at both widths
+    # (C integer promotion would widen char arithmetic to i32), plus narrow
+    # signed/unsigned compares, zext/trunc chains and narrow store/load
+    # locals. See the header comment in utils/programs/vm/narith.c.tmpl.
+    return programs.render("vm.narith", annotation=annotation)
+
+
 def render_vm_v7_pressure_program(annotation: str) -> str:
     # F11 stress: three 100-add chains -- one per if/else branch path plus a
     # straight-line tail -- so the value count blows past the 250-slot

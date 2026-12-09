@@ -1,0 +1,86 @@
+// Narrow integer arithmetic coverage (gap follow-up to the vector work:
+// add/sub/mul nsw i8 / i16). rustc -O0 emits native-width add nsw i8,
+// sub nsw i8 and mul nsw i8 in str/search glue and length bookkeeping --
+// the Probe B release+abort failure ("unsupported instruction: add nsw i8")
+// that exposed this gap. C integer promotion widens char arithmetic to i32,
+// so the case uses C23 _BitInt(8)/_BitInt(16): clang -O0 emits the same
+// native-width nsw ops at both widths. The VM rides them on the i32 register
+// file with mask-at-production (BS_ADD8..BS_MUL16): canonical 0-255 /
+// 0-65535 operands plus a result mask give exact two's-complement low bits
+// (nsw/nuw are dropped -- an overflowed native add is poison anyway).
+//
+// Conversion note: the emitter's cast matrix covers sext/trunc to/from i32
+// and i64 but NOT narrow->narrow sext (sext i8 to i16); every b8/b16 <->
+// int crossing here therefore routes through i32 (trunc i32 to i8/i16 on the
+// way in, sext i8/i16 to i32 on the way out), which is supported.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef _BitInt(8)  b8;
+typedef _BitInt(16) b16;
+
+// Helpers take/return i32 so the call boundary stays in the emitter's
+// supported cast domain; the narrow ops happen inside.
+static __attribute__((noinline))
+int32_t nadd8(int32_t a, int32_t b) {{
+    b8 x = (b8)a;
+    b8 y = (b8)b;
+    b8 r = x + y;                       // add nsw i8
+    return (int32_t)(int8_t)r;          // sext i8 to i32
+}}
+
+static __attribute__((noinline))
+int32_t nsub16(int32_t a, int32_t b) {{
+    b16 x = (b16)a;
+    b16 y = (b16)b;
+    b16 r = x - y;                      // sub nsw i16
+    return (int32_t)(int16_t)r;         // sext i16 to i32
+}}
+
+__attribute__((noinline, annotate("{annotation}")))
+uint32_t obf_target(uint32_t x) {{
+    b8  a = (b8)(int8_t)x;
+    b8  b = (b8)(int8_t)(x >> 5);
+    b16 w = (b16)(int16_t)(x * 7u);
+    b16 v = (b16)(int16_t)(x * 13u);
+
+    // Wrapping add/sub/mul at both widths (nsw in the IR; _BitInt wraps).
+    b8  s = a + b;
+    b8  d = a - b;
+    b8  m = s * d;
+    b16 t = w + v;
+    b16 u = w - v;
+    b16 q = t * u;
+
+    // Narrow compares + selects on the results.
+    uint32_t c1 = (s > (b8)(int8_t)100) ? 1u : 2u;
+    uint32_t c2 = (q < (b16)(int16_t)0) ? 4u : 8u;
+
+    // zext/trunc chains into wide arithmetic.
+    uint32_t z = (uint32_t)(uint8_t)(int8_t)m
+               + ((uint32_t)(uint16_t)(int16_t)q << 8);
+
+    // Store/load through narrow locals (rustc -O0 alloca pattern).
+    b8 buf[4];
+    buf[0] = s + d;
+    buf[1] = m ^ a;
+    b8 r0 = buf[0];
+    b8 r1 = buf[1];
+
+    // Helper calls (narrow ops inside, i32 boundary).
+    int32_t h1 = nadd8((int32_t)(int8_t)r0, (int32_t)(int8_t)r1);
+    int32_t h2 = nsub16((int32_t)(int16_t)z, (int32_t)(int16_t)(x * 3u));
+
+    return z ^ c1 ^ c2
+         ^ ((uint32_t)(uint8_t)(int8_t)(b8)h1 << 4)
+         ^ ((uint32_t)(uint16_t)(int16_t)(b16)h2 << 12)
+         ^ ((uint32_t)(uint8_t)(int8_t)((b8)h1 + (b8)h2) << 20);
+}}
+
+int main(int argc, char** argv) {{
+    uint32_t x = (argc > 1) ? (uint32_t)strtoul(argv[1], 0, 0) : 7u;
+    uint32_t r = obf_target(x);
+    printf("R=%u\n", r);
+    return (int)(r & 0xFF);
+}}

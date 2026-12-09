@@ -10,6 +10,7 @@ from ._common import (
     render_vm_v7_aggret_program,
     render_vm_v7_bools_program,
     render_vm_v7_vecs_program,
+    render_vm_v7_narith_program,
     render_vm_v7_pressure_program,
     render_vm_v7_call_i64_args_program,
     render_vm_v7_call_i64_ret_program,
@@ -1307,6 +1308,16 @@ def register(reg: Registry, **_opts) -> None:
                                    "vm_vec_desugar_present"],
             extra_opts=_DBG, category="vm",
             src_override=render_vm_v7_vecs_program(vm_v7))
+    # Narrow (i8/i16) add/sub/mul coverage (gap follow-up to item 2): the
+    # C23 _BitInt shapes emit native-width nsw ops that ride the i32 register
+    # file with mask-at-production (BS_ADD8..BS_MUL16); the narrow signed
+    # compare (q < 0 on a wrapped-negative i16 product) additionally pins the
+    # sign-extended-operand rewrite in VMImpl::run.
+    reg.add(name="rt_vm_v7_narith", passes=["vm"],
+            ann_override=vm_v7,
+            gates=VM_CORE_GATES + ["vm_enc_ctor", "vm_callees_global"],
+            extra_opts=_DBG, category="vm",
+            src_override=render_vm_v7_narith_program(vm_v7))
     reg.add(name="rt_vm_v7_pressure", passes=["vm"],
             ann_override=vm_v7,
             gates=VM_CORE_GATES + ["vm_enc_ctor"],

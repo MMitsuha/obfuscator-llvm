@@ -502,6 +502,21 @@ namespace llvm {
 		SmallVector<AggRetSwap, 4> AggRetSwaps;
 		void rollbackAggRets();
 
+		// Fill every recorded aggregate-argument representation natively on a
+		// post-normalisation failure path. getOrCreateAggRepr case 1 gives each
+		// aggregate parameter an EMPTY entry alloca whose only fill is the
+		// wrapper's AggArgDesc preload -- but a function that fails emission
+		// AFTER normalisation runs its (already-rewritten) body natively, so
+		// those leaf reads would observe uninitialised stack memory (measured:
+		// a vector-argument function with an emitter-rejected instruction
+		// returned garbage instead of its argument's bits). Inserting
+		// `store %Arg, %Repr` right after the alloca (which createEntryAlloca
+		// keeps in the entry alloca prefix, so it dominates every use) makes
+		// the skipped body faithful; the virtualised success path is untouched
+		// (the wrapper still fills the preg slot). No-op when no aggregate
+		// argument was ever represented.
+		void fillAggArgReprsNatively();
+
 		// Pre-validation for normalizeAggregates: mirrors every failure mode of
 		// getOrCreateAggRepr (leaf types, value kinds, paths, indirect/vararg
 		// aggregate calls, volatile/atomic loads) over the full request closure
@@ -532,6 +547,14 @@ namespace llvm {
 		// replacement is possible.
 		bool checkVectorDesugars();
 		bool desugarExtractElements();
+		// Vector -> scalar bitcasts (gap follow-up to item 2): eagerly
+		// rewritten into GEP(i8, 0) + scalar leaf load off the operand's
+		// representation, mirroring desugarExtractElements() (same
+		// pre-validation contract). The scalar -> vector direction has a
+		// vector result and is a repr root: getOrCreateAggRepr's 5b bitcast
+		// case materialises the scalar source into a temporary entry alloca
+		// and leaf-copies its bytes into the destination layout.
+		bool desugarScalarResultBitcasts();
 		// Route calls whose callee carries ABI-critical parameter attributes
 		// (sret/byval/inreg/...) through a forwarding trampoline. The engine
 		// marshals calls through a runtime-loaded callee pointer with a uniform

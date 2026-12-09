@@ -160,6 +160,15 @@ The VM maintains four separate typed register files:
 Slot 0 in each file is the zero/null sentinel. f32 values are widened to f64 on slot
 assignment and narrowed back when stored to memory or returned.
 
+Narrow integer values (i1/i8/i16) ride the i32 file: every producer
+canonicalises them there (`zext` on loads, `and`-masks on casts/call returns/
+args), so i32-width logic, compare and arithmetic ops are exact on the low
+bits. `add`/`sub`/`mul` on i8/i16 use the masked `BS_ADD8`..`BS_MUL16` kinds
+(see the BinSubop table); a narrow *signed* compare (`icmp slt/sle/sgt/sge`
+on i8/i16) is pre-rewritten to sign-extend both operands to i32 first, so the
+compare sees true two's-complement order rather than the canonical
+zero-extended slots.
+
 ### Interpreter state
 
 Interpreter state is held in allocas within `vm.entry` (the thin wrapper):
@@ -406,6 +415,21 @@ opc  [dst_reg:u8 — non-void only]  fn:u8  nargs:u8  [arg:u8 × nargs]
 | 10 | `BS_UDIV` | `udiv` |
 | 11 | `BS_SREM` | `srem` |
 | 12 | `BS_UREM` | `urem` |
+| 13 | `BS_ADD8` | `add` on i8 (masked) |
+| 14 | `BS_SUB8` | `sub` on i8 (masked) |
+| 15 | `BS_MUL8` | `mul` on i8 (masked) |
+| 16 | `BS_ADD16` | `add` on i16 (masked) |
+| 17 | `BS_SUB16` | `sub` on i16 (masked) |
+| 18 | `BS_MUL16` | `mul` on i16 (masked) |
+
+The narrow (`BS_ADD8`..`BS_MUL16`) kinds exist because i8/i16 `add`/`sub`/`mul`
+ride the i32 register file like the narrow logic ops: every producer of a
+narrow value canonicalises it there (loads zext, casts mask, call returns
+zext+mask, args zext), so an i32-width op is exact on the low bits — and the
+handler masks the result back to `0xFF`/`0xFFFF` to keep the slot canonical
+(`nsw`/`nuw` are dropped: an overflowed native add is poison anyway, the VM
+wraps deterministically). Narrow shifts/div remain unsupported (shift amounts
+and carry/poison semantics would not survive i32-width execution).
 
 **FBinSubop** (for `OP_BINOP_F`):
 
@@ -945,7 +969,7 @@ Common skip reasons:
 | `aggregate return unsupported in per-function engine mode` | Virtualised function returns an aggregate and `perFnEngine=1` | `OP_RET_VOID` is baked against the founding function's return type, so shared-engine mode only. Use `perFnEngine=0` (the default). |
 | `non-constant struct GEP index` / `unsupported aggregate leaf type` / `unsupported aggregate value kind` / `indirect aggregate-return call` / `vararg aggregate-return call` / `volatile/atomic aggregate load` / `aggregate call result escapes to a non-rewritten user` / `insertvalue/extractvalue path out of range` | Phase-1 aggregate pre-validation (`checkAggReprs`) could not represent the shape — the function is left byte-identical and native (safe-skip contract) | Set `aggregates=0` to leave all aggregate-touching functions native, or restructure the aggregate access. See [Aggregate support on Rust-fronted IR](#aggregate-support-on-rust-fronted-ir). |
 | `variadic indirect call (no callee to trampoline)` | Variadic-type call through a loaded pointer | Direct variadic call sites are forwarded through `__obf_vm_vtramp_` trampolines; a genuine indirect variadic call has no callee to forward to. Left native — correct, just not virtualised. |
-| `non-constant insertelement index` / `non-constant extractelement index` / `insertelement/extractelement index out of range` / `shuffle mask lane out of range` / `shufflevector input with unsupported or nested lane type` / `vector of i1 lanes unsupported (bit-packed layout)` / `vector-scalar bitcast (out of scope)` / `vector cast shape/lane mismatch` / `unsupported vector cast opcode` / `vector select condition must be i1 or <N x i1>` / `vector binop/compare/select: unsupported or nested lane type` | Vector-desugar pre-validation (`checkVectorDesugars` / `checkReprRecursive`) could not represent the shape — the function is left byte-identical and native | Restructure the vector access (constant lane indices, non-i1 lanes), or set `aggregates=0`. See [Vector instructions](#aggregate-support-on-rust-fronted-ir). |
+| `non-constant insertelement index` / `non-constant extractelement index` / `insertelement/extractelement index out of range` / `shuffle mask lane out of range` / `shufflevector input with unsupported or nested lane type` / `vector of i1 lanes unsupported (bit-packed layout)` / `unsupported bitcast scalar side` / `bitcast size mismatch` / `unsupported bitcast vector type` / `vector cast shape/lane mismatch` / `unsupported vector cast opcode` / `vector select condition must be i1 or <N x i1>` / `vector binop/compare/select: unsupported or nested lane type` | Vector-desugar pre-validation (`checkVectorDesugars` / `checkReprRecursive`) could not represent the shape — the function is left byte-identical and native | Restructure the vector access (constant lane indices, non-i1 lanes), or set `aggregates=0`. See [Vector instructions](#aggregate-support-on-rust-fronted-ir). |
 | `call-signature registry overflow (>65536 distinct FTys per engine)` | The module-wide call-signature registry would exceed the u16 index space | Pathological for real modules (each signature is a distinct `FunctionType`); split the module or reduce distinct call shapes. |
 | `cap_max_function_insts` | Global `-obf-max-function-insts` cap hit | Raise the global cap or do not annotate large functions. |
 | `budget_exhausted` | IR budget consumed by preceding passes | Raise `-obf-ir-budget-multiplier` or reduce intensity of pre-passes. |
@@ -988,7 +1012,12 @@ vector `load`/`store` (materialised through leaf copies), `insertelement`
 `GEP(i8, lane-offset)` + scalar leaf load), `shufflevector` with constant
 masks (`poison`/`undef` lanes concretised to zero bytes, following the
 constant determinisation contract), `bitcast` between equal-size supported
-vector/struct/array types (a byte-level reinterpretation = leaf copy),
+vector/struct/array types (a byte-level reinterpretation = leaf copy), and
+`bitcast` between a vector and a scalar of equal data-layout size where the
+scalar side is in the emitter's domain (`ptr`/`f32`/`f64`/8-64-bit ints) —
+the vector→scalar direction is eagerly rewritten to a leaf load, the
+scalar→vec direction materialises the scalar through a temporary entry alloca
+(gap follow-up, 2026-12-09),
 vector arithmetic/logic/shift binops, vector compares with non-i1 results,
 `select` with scalar or vector conditions, and vector casts
 (`trunc`/`zext`/`sext`/`fpext`/`fptrunc`/`fptosi`/`fptoui`/`sitofp`/
@@ -1004,8 +1033,10 @@ bit-packs i1 lanes in vector types (`getTypeStoreSize(<4 x i1>)` is 1 byte,
 measured: native clang `-O0` stores the mask `[0,0,0,1]` as the single byte
 `0x08`), which is inconsistent with the per-lane byte leaf layout;
 non-constant `insertelement`/`extractelement` indices; non-constant shuffle
-masks; vector↔scalar `bitcast`/casts; nested vector lanes; scalable
-vectors.
+masks; vector↔scalar non-bitcast casts (`trunc`/`zext`/`sext`/fp conversions);
+vector↔scalar `bitcast` whose scalar side is outside the emitter's domain
+(e.g. i128) or whose data-layout sizes disagree; nested vector lanes;
+scalable vectors.
 
 **Variadic call sites (item 4, 2026-12-09).** Direct variadic calls inside a
 virtualised function are forwarded through module-cached
@@ -1031,7 +1062,12 @@ callee) safe-skips; variadic *functions* themselves still safe-skip on
 > user-graph escape rule for trampolined calls) before any rewrite, so an
 > unrepresentable function is left byte-identical; and every aggregate-return
 > swap is journalled (`AggRetSwaps`) and rolled back with a faithful load off
-> the representation on every post-normalisation failure path.
+> the representation on every post-normalisation failure path. Aggregate
+> *arguments* are covered too: their representation allocas are empty until
+> the wrapper preloads them, so a function that fails emission after
+> normalisation would otherwise run natively reading uninitialised stack
+> memory — `fillAggArgReprsNatively()` inserts the `store %Arg, %Repr` on
+> every such failure path instead (gap follow-up, 2026-12-09).
 >
 > The `aggregates=0` knob remains as an A/B switch and conservative escape
 > hatch — it restores the pre-Phase-1 contract (every function touching an

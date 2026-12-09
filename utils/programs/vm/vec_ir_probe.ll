@@ -148,6 +148,31 @@ entry:
 }
 
 ; ---------------------------------------------------------------------------
+; Vector <-> scalar bitcasts (gap follow-up to item 2). The vec->scalar
+; direction is eagerly desugared into a leaf load (desugarScalarResultBitcasts);
+; the scalar->vec direction is a repr root rebuilt by 5b's temp-alloca path;
+; the roundtrip binds both in one function.
+; ---------------------------------------------------------------------------
+define i64 @f_bc_to_scalar(<2 x i32> %v) {
+entry:
+  %b = bitcast <2 x i32> %v to i64
+  ret i64 %b
+}
+
+define <2 x i32> @f_bc_from_scalar(i64 %s) {
+entry:
+  %b = bitcast i64 %s to <2 x i32>
+  ret <2 x i32> %b
+}
+
+define i64 @f_bc_roundtrip(i64 %s) {
+entry:
+  %v = bitcast i64 %s to <2 x i32>
+  %b = bitcast <2 x i32> %v to i64
+  ret i64 %b
+}
+
+; ---------------------------------------------------------------------------
 ; Differential driver: main() exercises every probe shape with fixed inputs,
 ; folds each result into one accumulator, and prints the accumulator after
 ; EVERY helper (step-labelled R= lines) so a base-vs-obf diff pinpoints the
@@ -406,5 +431,30 @@ entry:
   %acc100 = mul i32 %acc99, 33
   %acc101 = add i32 %acc100, %ldt1
   %sp17 = call i32 (ptr, ...) @printf(ptr @vfmt, i8 100, i32 %acc101)
-  ret i32 %acc101
+  ; vec->scalar bitcast: <2 x i32> (111, 222) -> i64, folded via trunc
+  %v2i = load <2 x i32>, ptr @pbuf
+  %rvbs = call i64 (<2 x i32>) @f_bc_to_scalar(<2 x i32> %v2i)
+  %llbts = trunc i64 %rvbs to i32
+  %acc102 = mul i32 %acc101, 33
+  %acc103 = add i32 %acc102, %llbts
+  %sp18 = call i32 (ptr, ...) @printf(ptr @vfmt, i8 101, i32 %acc103)
+  ; scalar->vec bitcast: i64 77 -> <2 x i32> (77, 0), both lanes folded
+  %rvbf = call <2 x i32> (i64) @f_bc_from_scalar(i64 77)
+  store <2 x i32> %rvbf, ptr %sc
+  %lgbs0 = getelementptr i32, ptr %sc, i64 0
+  %llbs0 = load i32, ptr %lgbs0
+  %lgbs1 = getelementptr i32, ptr %sc, i64 1
+  %llbs1 = load i32, ptr %lgbs1
+  %acc104 = mul i32 %acc103, 33
+  %acc105 = add i32 %acc104, %llbs0
+  %acc106 = mul i32 %acc105, 33
+  %acc107 = add i32 %acc106, %llbs1
+  %sp19 = call i32 (ptr, ...) @printf(ptr @vfmt, i8 102, i32 %acc107)
+  ; roundtrip: i64 88 -> <2 x i32> -> i64
+  %rvbr = call i64 (i64) @f_bc_roundtrip(i64 88)
+  %llbrt = trunc i64 %rvbr to i32
+  %acc108 = mul i32 %acc107, 33
+  %acc109 = add i32 %acc108, %llbrt
+  %sp20 = call i32 (ptr, ...) @printf(ptr @vfmt, i8 103, i32 %acc109)
+  ret i32 %acc109
 }

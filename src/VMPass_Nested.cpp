@@ -129,10 +129,10 @@ Function* VMImpl::getOrCreateNestedBinopHelper() {
 
 	BasicBlock* MergeBB = BasicBlock::Create(Ctx, "merge", HF);
 	BasicBlock* DefBB = BasicBlock::Create(Ctx, "def", HF);
-	SwitchInst* SW = B.CreateSwitch(Sub32, DefBB, 12);
+	SwitchInst* SW = B.CreateSwitch(Sub32, DefBB, 18);
 
 	IRBuilder<> BM(MergeBB);
-	auto* Phi = BM.CreatePHI(I32Ty, 13, "r");
+	auto* Phi = BM.CreatePHI(I32Ty, 19, "r");
 	BM.CreateRet(Phi);
 
 	{
@@ -164,6 +164,14 @@ Function* VMImpl::getOrCreateNestedBinopHelper() {
 	addCase(BS_UDIV, "udiv", [&](IRBuilder<>& BC) { return BC.CreateUDiv(AArg, BArg, "udiv"); });
 	addCase(BS_SREM, "srem", [&](IRBuilder<>& BC) { return BC.CreateSRem(AArg, BArg, "srem"); });
 	addCase(BS_UREM, "urem", [&](IRBuilder<>& BC) { return BC.CreateURem(AArg, BArg, "urem"); });
+	// Narrow (i8/i16) add/sub/mul: mask back to the source width, mirroring
+	// the OP_BINOP handler exactly (same addCase pattern, same counts).
+	addCase(BS_ADD8, "add8", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateAdd(AArg, BArg, "add8"), BC.getInt32(0xFF), "m8"); });
+	addCase(BS_SUB8, "sub8", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateSub(AArg, BArg, "sub8"), BC.getInt32(0xFF), "m8"); });
+	addCase(BS_MUL8, "mul8", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateMul(AArg, BArg, "mul8"), BC.getInt32(0xFF), "m8"); });
+	addCase(BS_ADD16, "add16", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateAdd(AArg, BArg, "add16"), BC.getInt32(0xFFFF), "m16"); });
+	addCase(BS_SUB16, "sub16", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateSub(AArg, BArg, "sub16"), BC.getInt32(0xFFFF), "m16"); });
+	addCase(BS_MUL16, "mul16", [&](IRBuilder<>& BC) { return BC.CreateAnd(BC.CreateMul(AArg, BArg, "mul16"), BC.getInt32(0xFFFF), "m16"); });
 
 	return HF;
 }

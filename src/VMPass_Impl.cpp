@@ -710,9 +710,44 @@ bool VMImpl::run() {
 			// A mid-normalisation bail can leave swapped aggregate returns in
 			// the body; the safe-skip must run them natively and faithfully.
 			rollbackAggRets();
+			fillAggArgReprsNatively();
 			return false;
 		}
 	}
+
+	// Narrow signed compares (icmp slt/sle/sgt/sge on i8/i16): narrow values
+	// live in canonical zero-extended i32 slots (0-255 / 0-65535 -- every
+	// producer zexts/masks), so a raw i32-width signed compare would treat
+	// them as unsigned: exact only on non-negative values (the OP_ICMP
+	// comment's caveat), and WRONG as soon as the high bit is set -- e.g.
+	// `q < 0` on an i16 product that wrapped negative. Sign-extend both
+	// operands to i32 first (OP_CAST CK_SEXT8/16 sign-extend the canonical
+	// slot's low bits, so the i32 compare then sees true two's-complement
+	// order). Unsigned and equality narrow compares are exact as-is and left
+	// alone; vector compares go through the aggregate machinery, not here.
+	// The inserted sexts are correct natively too, so a later safe-skip is
+	// unaffected.
+	for (BasicBlock& BB : F)
+		for (Instruction& I : BB) {
+			auto* CI = dyn_cast<ICmpInst>(&I);
+			if (!CI) continue;
+			switch (CI->getPredicate()) {
+			case CmpInst::ICMP_SLT: case CmpInst::ICMP_SLE:
+			case CmpInst::ICMP_SGT: case CmpInst::ICMP_SGE:
+				break;
+			default: continue;
+			}
+			if (CI->getNumOperands() != 2) continue;
+			Type* OTy = CI->getOperand(0)->getType();
+			if (!OTy->isIntegerTy()) continue;
+			unsigned W = OTy->getIntegerBitWidth();
+			if (W != 8 && W != 16) continue;
+			IRBuilder<> B(CI);
+			Value* SA = B.CreateSExt(CI->getOperand(0), I32Ty, "nsc.sext");
+			Value* SB = B.CreateSExt(CI->getOperand(1), I32Ty, "nsc.sext");
+			CI->setOperand(0, SA);
+			CI->setOperand(1, SB);
+		}
 
 	// Widen f32 allocas to f64 so OP_LOAD_F / OP_STORE_F (which always
 	// operate on 8 bytes) never read/write past the end of a 4-byte slot.
@@ -775,6 +810,7 @@ bool VMImpl::run() {
 		// undef (§8.5(4) defect mechanism -- un-rolled-back `ret undef` is
 		// what panicked hashbrown's growth computation).
 		rollbackAggRets();
+		fillAggArgReprsNatively();
 		return false;
 	}
 
@@ -786,6 +822,7 @@ bool VMImpl::run() {
 		if (Cfg.perFnEngine) {
 			FailReason = "aggregate return unsupported in per-function engine mode";
 			rollbackAggRets();
+			fillAggArgReprsNatively();
 			return false;
 		}
 		AggRetPregSlot = E.AggRetPreg;
@@ -797,6 +834,7 @@ bool VMImpl::run() {
 		if (!verifyBytecode(E, CTSalt, OpMap, VErr, BadIP, SaltConst, BlindTargets, KeyedDispatch)) {
 			FailReason = ("bytecode verify failed at ip " + std::to_string(BadIP) + ": " + VErr);
 			rollbackAggRets();
+			fillAggArgReprsNatively();
 			return false;
 		}
 	}
@@ -821,6 +859,7 @@ bool VMImpl::run() {
 			if (Projected > 65536) {
 				FailReason = "call-signature registry overflow (>65536 distinct FTys per engine)";
 				rollbackAggRets();
+				fillAggArgReprsNatively();
 				return false;
 			}
 		}
