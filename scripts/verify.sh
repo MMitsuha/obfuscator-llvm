@@ -12,10 +12,27 @@ set -u
 BUILD="${1:-$(cd "$(dirname "$0")/.." && pwd)/build}"
 LLVM_BIN="${2:-/opt/homebrew/opt/llvm/bin}"
 PLUGIN="$BUILD/libLLVMObfuscator.dylib"
+if [ ! -f "$PLUGIN" ]; then PLUGIN="$BUILD/libLLVMObfuscator.so"; fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 export PATH="$LLVM_BIN:$PATH"
+
+# llc's own default is static relocations. The host linkers used here
+# (clang / rustc) default to PIE on Linux, macOS and the BSDs and reject
+# those ("relocation R_X86_64_32S cannot be used against local symbol"),
+# so pass the relocation model the compiler front end would use.
+LLC_RELOC=()
+case "$(uname -s)" in
+  Linux|Darwin|*FreeBSD*|*OpenBSD*|*NetBSD*) LLC_RELOC=("-relocation-model=pic") ;;
+esac
+
+# The C fixtures build for the host: arm64-apple-macosx on Apple-silicon
+# Macs (the historical hardcode), clang's host default everywhere else.
+C_TARGET=()
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+  C_TARGET=(-target arm64-apple-macosx11.0)
+fi
 
 PASS=0
 FAIL=0
@@ -71,10 +88,10 @@ int main(void) {
 }
 EOF
 
-clang -O1 -target arm64-apple-macosx11.0 "$WORK/c_prog.c" -o "$WORK/c_base"
+clang -O1 "${C_TARGET[@]+${C_TARGET[@]}}" "$WORK/c_prog.c" -o "$WORK/c_base"
 C_BASE=$("$WORK/c_base")
 
-clang -S -emit-llvm -O1 -target arm64-apple-macosx11.0 "$WORK/c_prog.c" -o "$WORK/c.ll"
+clang -S -emit-llvm -O1 "${C_TARGET[@]+${C_TARGET[@]}}" "$WORK/c_prog.c" -o "$WORK/c.ll"
 
 echo
 echo "== C frontend (opt + llc + clang link) =="
@@ -85,7 +102,7 @@ run_c_passes() { # run_c_passes <label> <passes>
     report "c:$label (opt)" "ok" "FAILED: $(head -2 "$WORK/c_$label.err")"
     return
   fi
-  if ! llc -filetype=obj "$WORK/c_$label.ll" -o "$WORK/c_$label.o" 2>>"$WORK/c_$label.err"; then
+  if ! llc -filetype=obj "${LLC_RELOC[@]+${LLC_RELOC[@]}}" "$WORK/c_$label.ll" -o "$WORK/c_$label.o" 2>>"$WORK/c_$label.err"; then
     report "c:$label (llc)" "ok" "FAILED: $(head -2 "$WORK/c_$label.err")"
     return
   fi
@@ -109,7 +126,7 @@ run_c_passes all "bogus,substitution,split-basic-blocks,flattening"
 echo
 echo "== C frontend (clang -fpass-plugin, env-var pipeline insertion) =="
 export LLVM_OBF_SCALAROPTIMIZERLATE_PASSES="flattening, bogus, substitution, split-basic-blocks"
-if clang -O1 -fpass-plugin="$PLUGIN" -target arm64-apple-macosx11.0 \
+if clang -O1 -fpass-plugin="$PLUGIN" "${C_TARGET[@]+${C_TARGET[@]}}" \
      "$WORK/c_prog.c" -o "$WORK/c_plugin" 2>"$WORK/c_plugin.err"; then
   report "c:-fpass-plugin" "$C_BASE" "$("$WORK/c_plugin")"
 else
@@ -199,7 +216,7 @@ run_rust_passes() { # run_rust_passes <label> <passes>
     report "rust:$label (opt)" "ok" "FAILED: $(head -2 "$WORK/rust_$label.err")"
     return
   fi
-  if ! llc -filetype=obj "$WORK/rust_$label.ll" -o "$WORK/rust_$label.o" 2>>"$WORK/rust_$label.err"; then
+  if ! llc -filetype=obj "${LLC_RELOC[@]+${LLC_RELOC[@]}}" "$WORK/rust_$label.ll" -o "$WORK/rust_$label.o" 2>>"$WORK/rust_$label.err"; then
     report "rust:$label (llc)" "ok" "FAILED: $(head -2 "$WORK/rust_$label.err")"
     return
   fi
@@ -212,7 +229,7 @@ run_rust_passes() { # run_rust_passes <label> <passes>
   report "rust:$label" "$RUST_BASE" "$("$WORK/rust_$label")"
   printf '         IR lines: %s (baseline %s), obj: %s B\n' \
     "$(wc -l < "$WORK/rust_$label.ll")" "$(wc -l < "$WORK/rust.ll")" \
-    "$(stat -f%z "$WORK/rust_$label.o")"
+    "$(wc -c < "$WORK/rust_$label.o" | tr -d ' ')"
 }
 
 run_rust_passes bogus "bogus"

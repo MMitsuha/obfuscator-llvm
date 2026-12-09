@@ -26,7 +26,7 @@
 #       --no-split        prog.rs already exports its entry points; do not
 #                         rewrite `fn main()`
 #       --entry NAME      entry point name for --no-split (default: __obf_main)
-#       --plugin FILE     pass plugin            (default: build/libLLVMObfuscator.dylib)
+#       --plugin FILE     pass plugin            (default: build/libLLVMObfuscator.{dylib,so})
 #       --llvm-bin DIR    directory holding opt/llc
 #   -R, --rustc-opt ARGS  extra rustc args for the IR-emission and driver-link
 #                         invocations, e.g. -R "-C panic=abort" (the vm pass
@@ -63,7 +63,20 @@ PASSES="bogus,substitution,split-basic-blocks,flattening"
 OPT_LEVEL=3
 EDITION=2021
 ENTRY="__obf_main"
-PLUGIN="${LLVM_OBF_PLUGIN:-$REPO_ROOT/build/libLLVMObfuscator.dylib}"
+if [ -n "${LLVM_OBF_PLUGIN:-}" ]; then
+  PLUGIN="$LLVM_OBF_PLUGIN"
+else
+  # The plugin's extension is platform-dependent (.dylib on macOS, .so
+  # elsewhere); try both, like the cargo wrapper does.
+  PLUGIN=""
+  for _ext in dylib so; do
+    if [ -f "$REPO_ROOT/build/libLLVMObfuscator.$_ext" ]; then
+      PLUGIN="$REPO_ROOT/build/libLLVMObfuscator.$_ext"
+      break
+    fi
+  done
+  [ -n "$PLUGIN" ] || PLUGIN="$REPO_ROOT/build/libLLVMObfuscator.dylib"
+fi
 LLVM_BIN=""
 RUSTC_OPTS=()
 WORKDIR=""
@@ -135,9 +148,36 @@ if not m:
              "either mark your entry point with "
              "`#[no_mangle] pub extern \"C\"` and use --no-split, "
              "or pass --lib/--driver" % src)
-lib = pat.sub(
-    lambda g: '%s#[no_mangle] pub extern "C" fn %s()%s{' % (g.group(1), entry, g.group(2)),
-    text, count=1)
+# The body moves into a plain Rust function that the extern "C" entry calls
+# under catch_unwind: rustc compiles panic sites inside extern "C" functions
+# as panic_cannot_unwind (the C ABI has no unwind protocol) and unwinding
+# through such a frame aborts too, so without this a panic in the body would
+# exit 134 (SIGABRT) instead of the message + 101 that Rust's default main
+# produces.
+impl = entry + "_impl"
+def repl(g):
+    ind = g.group(1)
+    ret = (g.group(2) or "").strip()
+    if ret:
+        return ('%s#[no_mangle] pub extern "C" fn %s() %s {\n'
+                '%s    match std::panic::catch_unwind(|| %s()) {\n'
+                '%s        Ok(__v) => __v,\n'
+                '%s        Err(_) => std::process::exit(101),\n'
+                '%s    }\n'
+                '%s}\n'
+                '\n'
+                '%sfn %s() %s {' % (ind, entry, ret, ind, impl,
+                                    ind, ind, ind, ind,
+                                    ind, impl, ret))
+    return ('%s#[no_mangle] pub extern "C" fn %s() {\n'
+            '%s    if std::panic::catch_unwind(|| %s()).is_err() {\n'
+            '%s        std::process::exit(101);\n'
+            '%s    }\n'
+            '%s}\n'
+            '\n'
+            '%sfn %s() {' % (ind, entry, ind, impl,
+                             ind, ind, ind, ind, impl))
+lib = pat.sub(repl, text, count=1)
 open(lib_out, 'w').write(lib)
 open(drv_out, 'w').write(
     'extern "C" { fn %s(); }\n'
@@ -176,8 +216,44 @@ opt -S -load-pass-plugin="$PLUGIN" -passes="$PASSES" \
     "$LL.ll" -o "$LL.obf.ll" 2>"$LL.opt.err" || {
       sed 's/^/        /' "$LL.opt.err"; die "opt failed"; }
 
-echo "  [3/5] llc -filetype=obj"
-llc -filetype=obj "$LL.obf.ll" -o "$LL.obf.o"
+# rustc codegens with a target-dependent relocation model (PIC on
+# Linux/Darwin/BSD hosts) but never puts it in the IR: llc has to be told
+# it explicitly, or it falls back to static relocations and the driver-link
+# rustc step fails on PIE toolchains ("relocation R_X86_64_32S cannot be
+# used against local symbol; recompile with -fPIC"). An explicit
+# -C relocation-model passed via -R wins.
+RELOC_MODEL=""
+_ro_n=${#RUSTC_OPTS[@]}
+_ro_i=0
+while [ "$_ro_i" -lt "$_ro_n" ]; do
+  _ro_o="${RUSTC_OPTS[$_ro_i]}"
+  case "$_ro_o" in
+    *relocation-model=*)
+      RELOC_MODEL="${_ro_o##*relocation-model=}"; break ;;
+    -C)
+      _ro_next="${RUSTC_OPTS[$((_ro_i + 1))]:-}"
+      case "$_ro_next" in
+        relocation-model=*)
+          RELOC_MODEL="${_ro_next#relocation-model=}"; break ;;
+        relocation-model)
+          RELOC_MODEL="${RUSTC_OPTS[$((_ro_i + 2))]:-}"; break ;;
+      esac ;;
+  esac
+  _ro_i=$((_ro_i + 1))
+done
+if [ -z "$RELOC_MODEL" ]; then
+  case "$(uname -s)" in
+    Linux|Darwin|*FreeBSD*|*OpenBSD*|*NetBSD*) RELOC_MODEL="pic" ;;
+  esac
+fi
+LLC_OPTS=()
+if [ -n "$RELOC_MODEL" ]; then
+  echo "  [3/5] llc -filetype=obj -relocation-model=$RELOC_MODEL"
+  LLC_OPTS+=("-relocation-model=$RELOC_MODEL")
+else
+  echo "  [3/5] llc -filetype=obj"
+fi
+llc -filetype=obj "${LLC_OPTS[@]+${LLC_OPTS[@]}}" "$LL.obf.ll" -o "$LL.obf.o"
 
 echo "  [4/5] ar"
 LIBNAME="lib${BASE}_obf.a"

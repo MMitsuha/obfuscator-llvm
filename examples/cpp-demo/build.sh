@@ -90,6 +90,15 @@ if [ "$MODE" = "ir" ]; then
   done
 fi
 
+# llc's own default is static relocations. The host C++ linker defaults
+# to PIE on Linux/macOS/BSD and rejects those ("relocation R_X86_64_32S
+# cannot be used against local symbol"), so pass the relocation model
+# the compiler would use.
+LLC_RELOC=()
+case "$(uname -s)" in
+  Linux|Darwin|*FreeBSD*|*OpenBSD*|*NetBSD*) LLC_RELOC=("-relocation-model=pic") ;;
+esac
+
 mkdir -p "$OUT_DIR"
 CXXFLAGS=(-O"$OPT_LEVEL" -std=c++17 -Wall -Wextra -I"$DOCS")
 
@@ -127,7 +136,7 @@ else
             -obf-deterministic "-obf-seed=$SEED")
   [ -n "$SPEC" ] && OPT_ARGS+=("-obf-all=$SPEC")
   opt "${OPT_ARGS[@]}" "$LL" -o "$OBF_LL"
-  llc -filetype=obj "$OBF_LL" -o "$OBF_OBJ"
+  llc -filetype=obj "${LLC_RELOC[@]+${LLC_RELOC[@]}}" "$OBF_LL" -o "$OBF_OBJ"
   "$CXX" "$OBF_OBJ" -o "$OBF"
   printf '    IR lines : %s -> %s\n' \
     "$(wc -l < "$LL" | tr -d ' ')" "$(wc -l < "$OBF_LL" | tr -d ' ')"

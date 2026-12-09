@@ -4,8 +4,9 @@
 # Builds a small workspace (one library crate + one binary crate that depends
 # on it) twice -- once with the wrapper active and once with obfuscation
 # disabled -- and verifies that the two binaries produce identical output, that
-# the library crate and the build script are passed through untouched, and that
-# a `fn main() -> Result<..>` crate falls back instead of being miscompiled.
+# the library crate and the build script are passed through untouched, that the
+# obfuscated build does not silently degrade to a plain one, and that a
+# `fn main() -> Result<..>` crate falls back instead of being miscompiled.
 #
 # Usage: ./verify-cargo.sh [path/to/repo]
 set -u
@@ -137,6 +138,16 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+# A degraded obfuscation must not pass unnoticed: every failure path
+# (IR emission, opt, llc, ar, shim link) falls back to a plain build,
+# and "obfuscated == plain output" below cannot tell the difference
+# because both binaries are then plain.
+if grep -qE "obfuscation skipped|falling back to a normal build" "$OBF_LOG"; then
+  report "no silent fallback to plain build" "clean" "fell back (see $OBF_LOG)"
+else
+  report "no silent fallback to plain build" "clean" "clean"
+fi
+
 # --------------------------------------------------------------- plain build
 cargo clean >/dev/null 2>&1
 LLVM_OBF_CARGO_DISABLE=1 cargo build >/dev/null 2>&1
@@ -165,6 +176,34 @@ else
     && report "Result-main falls back" "skipped" "skipped" \
     || report "Result-main falls back" "skipped" "obfuscated anyway"
   report "Result-main output" "acc=808040" "$RES_OUT"
+fi
+
+# ------------------------------------------------- panicking main exits like plain
+cargo clean >/dev/null 2>&1
+cat >"$WORK/proj/mybin/src/main.rs" <<'EOF'
+fn main() {
+    println!("before {}", mylib::classify(0));
+    panic!("boom");
+}
+EOF
+PAN_LOG="$WORK/pan.log"
+LLVM_OBF_VERBOSE=1 cargo build >"$PAN_LOG" 2>&1
+if [ $? -ne 0 ]; then
+  report "panicking-main build" "success" "FAILED"
+  tail -10 "$PAN_LOG"
+else
+  grep -q "obfuscating crate 'mybin'" "$PAN_LOG" \
+    && report "panicking-main obfuscated" "yes" "yes" \
+    || report "panicking-main obfuscated" "yes" "no"
+  PAN_OUT=$(./target/debug/mybin 2>/dev/null); PAN_CODE=$?
+  PAN_MSG=$(./target/debug/mybin 2>&1 >/dev/null | grep -c '^boom$')
+  report "panicking-main stdout" "before 1" "$PAN_OUT"
+  # rustc compiles panic sites inside extern "C" functions as aborts
+  # (panic_cannot_unwind), and unwinding through such a frame aborts too;
+  # the wrapper's entry catches the panic and must exit the way Rust's
+  # default main does (message + 101), not with SIGABRT (134).
+  report "panicking-main exit code" "101" "$PAN_CODE"
+  report "panicking-main message" "printed" "$([ "$PAN_MSG" -ge 1 ] && echo printed || echo missing)"
 fi
 
 echo

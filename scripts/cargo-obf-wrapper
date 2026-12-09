@@ -166,6 +166,15 @@ ENTRY = "__cargo_obf_main"
 def rewrite_main(text):
     """Rewrite `fn main()` into an exported entry point.
 
+    The body moves into a plain Rust function (`<entry>_impl`) that the
+    extern "C" entry calls under `catch_unwind`, exiting 101 on panic.
+    rustc compiles panic sites inside an extern "C" function as
+    `panic_cannot_unwind` (the C ABI has no unwind protocol), and unwinding
+    through such a frame aborts too, so a panic anywhere in the body would
+    otherwise kill the process with SIGABRT (134) instead of the message +
+    exit 101 that Rust's default `main` produces. Catching inside the entry
+    keeps the panic from ever crossing the FFI boundary.
+
     Returns (new_text, ok, reason). `ok` is False when the source has no
     plain `fn main()`, or when its signature is one the shim cannot forward
     faithfully -- in particular a return type, because the generated driver
@@ -181,8 +190,20 @@ def rewrite_main(text):
         return text, False, ("`fn main() %s` has a return type; the shim driver "
                              "cannot forward it without losing the exit code"
                              % ret)
+    impl = ENTRY + "_impl"
     replaced = MAIN_RE.sub(
-        lambda g: '%s#[no_mangle] pub extern "C" fn %s(){' % (g.group(1), ENTRY),
+        lambda g: (
+            '%s#[no_mangle] pub extern "C" fn %s() {\n'
+            '%s    if std::panic::catch_unwind(|| %s()).is_err() {\n'
+            '%s        std::process::exit(101);\n'
+            '%s    }\n'
+            '%s}\n'
+            '\n'
+            '%sfn %s() {' % (g.group(1), ENTRY,
+                             g.group(1), impl,
+                             g.group(1), g.group(1),
+                             g.group(1), g.group(1),
+                             impl)),
         text,
         count=1,
     )
@@ -200,6 +221,8 @@ class Invoc(object):
         self.edition = None
         self.opt_level = None
         self.debuginfo = None
+        self.reloc_model = None
+        self.target = None
         # Ready-to-splice `--extern NAME=PATH` pairs. The IR pass and the shim
         # link both have to carry them, otherwise a bin crate that calls into a
         # library dependency fails to resolve those symbols.
@@ -259,6 +282,12 @@ class Invoc(object):
                     self.opt_level = code.split("=", 1)[1]
                 elif code.startswith("debuginfo="):
                     self.debuginfo = code.split("=", 1)[1]
+                elif code.startswith("relocation-model="):
+                    self.reloc_model = code.split("=", 1)[1]
+                elif code == "relocation-model" and i + 2 < n:
+                    # Space-separated form: -C relocation-model <value>
+                    self.reloc_model = args[i + 2]
+                    i += 1
                 i += 2
                 continue
             if a.startswith("-C"):
@@ -267,6 +296,8 @@ class Invoc(object):
                     self.opt_level = code.split("=", 1)[1]
                 elif code.startswith("debuginfo="):
                     self.debuginfo = code.split("=", 1)[1]
+                elif code.startswith("relocation-model="):
+                    self.reloc_model = code.split("=", 1)[1]
                 i += 1
                 continue
             if a == "--extern" and i + 1 < n:
@@ -275,6 +306,14 @@ class Invoc(object):
                 continue
             if a.startswith("--extern="):
                 self.externs += ["--extern", a.split("=", 1)[1]]
+                i += 1
+                continue
+            if a == "--target" and i + 1 < n:
+                self.target = args[i + 1]
+                i += 2
+                continue
+            if a.startswith("--target="):
+                self.target = a.split("=", 1)[1]
                 i += 1
                 continue
             if a.endswith(".rs") and not a.startswith("-"):
@@ -292,6 +331,62 @@ class Invoc(object):
         if self.crate_name == "___" or self.crate_name is None:
             return True
         return False
+
+
+# rustc's relocation-model values that llc accepts verbatim.
+UNIX_TARGET_HINTS = ("linux", "darwin", "freebsd", "openbsd", "netbsd",
+                     "dragonfly", "ios", "macos", "solaris", "illumos")
+
+
+def scan_reloc_model(tokens):
+    """Find an explicit `-C relocation-model` in a flat rustc argv."""
+    i, n = 0, len(tokens)
+    while i < n:
+        t = tokens[i]
+        if t == "-C" and i + 1 < n:
+            nxt = tokens[i + 1]
+            if nxt.startswith("relocation-model="):
+                return nxt.split("=", 1)[1]
+            if nxt == "relocation-model" and i + 2 < n:
+                return tokens[i + 2]
+            i += 2
+            continue
+        if t.startswith("-C") and "relocation-model=" in t:
+            return t.split("relocation-model=", 1)[1]
+        i += 1
+    return None
+
+
+def llc_reloc_model(inv):
+    """The relocation model llc must use for the obfuscated object.
+
+    rustc codegens with a target-dependent relocation model -- PIC on
+    essentially every ELF/Darwin target -- but that choice never reaches
+    the IR, so llc has to be told it explicitly. Left to its own default
+    (static on x86_64 ELF) the object carries R_X86_64_32S relocations
+    and the final rustc link fails on PIE toolchains with "relocation
+    R_X86_64_32S cannot be used against local symbol; recompile with
+    -fPIC".
+
+    An explicit -C relocation-model wins -- from cargo's flags (inv) or
+    from LLVM_OBF_CARGO_RUSTC_OPTS, whose tokens the driver link also
+    receives. Otherwise the target family (or the host, when cargo did
+    not pass --target) decides; non-unix targets keep llc's default,
+    the behavior this wrapper has always had there.
+    """
+    model = inv.reloc_model or scan_reloc_model(RUSTC_OPTS)
+    if model:
+        return model
+    target = inv.target
+    if target is None:
+        # No --target: cargo builds for the host.
+        if sys.platform.startswith(("linux", "darwin", "freebsd",
+                                    "openbsd", "netbsd")):
+            return "pic"
+        return None
+    if any(h in target.lower() for h in UNIX_TARGET_HINTS):
+        return "pic"
+    return None
 
 
 def should_obfuscate(inv):
@@ -439,7 +534,15 @@ def obfuscate(rustc, inv, args):
 
         # --- 3. lower and archive -----------------------------------------
         obj_path = os.path.join(work, "crate_obf.o")
-        if run([llc, "-filetype=obj", obf_path, "-o", obj_path]) != 0:
+        llc_cmd = [llc, "-filetype=obj"]
+        reloc = llc_reloc_model(inv)
+        if reloc:
+            # Match the relocation model rustc links with; see
+            # llc_reloc_model() for why this cannot be left to llc.
+            llc_cmd.append("-relocation-model=%s" % reloc)
+            log("llc relocation model: %s" % reloc)
+        llc_cmd += [obf_path, "-o", obj_path]
+        if run(llc_cmd) != 0:
             log("llc failed")
             return None
         lib_path = os.path.join(work, "libcargo_obf.a")

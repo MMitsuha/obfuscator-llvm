@@ -36,6 +36,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LLVM_BIN="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}"
 export PATH="$LLVM_BIN:$PATH"
 
+# llc's own default is static relocations; the host rustc link below is
+# PIE on Linux/macOS/BSD and rejects those ("relocation R_X86_64_32S
+# cannot be used against local symbol"), so pass the model rustc uses.
+LLC_RELOC=()
+case "$(uname -s)" in
+  Linux|Darwin|*FreeBSD*|*OpenBSD*|*NetBSD*) LLC_RELOC=("-relocation-model=pic") ;;
+esac
+
 PLUGIN="${OBF_PLUGIN:-$REPO_ROOT/build/libLLVMObfuscator.dylib}"
 if [ ! -f "$PLUGIN" ]; then PLUGIN="${PLUGIN%.dylib}.so"; fi
 if [ ! -f "$PLUGIN" ]; then
@@ -208,7 +216,7 @@ run_probe_a() { # run_probe_a <label> <rustc opt-level/panic args...>
   fi
 
   # Obfuscated build.
-  if ! llc -filetype=obj "$WORK/probe_a_${label}_vm.ll" \
+  if ! llc -filetype=obj "${LLC_RELOC[@]+${LLC_RELOC[@]}}" "$WORK/probe_a_${label}_vm.ll" \
        -o "$WORK/probe_a_${label}.o" 2>>"$log"; then
     echo "      parity: llc FAILED"; tail -3 "$log"; set -e; return
   fi
