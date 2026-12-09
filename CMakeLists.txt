@@ -98,58 +98,74 @@ endif()
 # ---------------------------------------------------------------------------
 # The plugin body is the xollvm engine (merged into this repository), plus the
 # obfuscator-llvm legacy compatibility layer (registration/LegacyCompat.cpp).
+# Sources are grouped by subsystem:
+#   support/    shared infrastructure (RNG, opaque predicates, reporting, ...)
+#   pipeline/   config / options / annotation analysis / pass orchestration
+#   passes/     the obfuscation transformations themselves
+#   adecomp/    anti-decompiler techniques (adec)
+#   vm/         code virtualisation engine (VMPass*)
+#   registration/ plugin entry point + legacy workflow compat layer
 set(OBF_SOURCES
-  src/Utils.cpp
-  src/OpaqueUtils.cpp
-  src/ObfDebug.cpp
-  src/ObfMetrics.cpp
-  src/ObfReport.cpp
-  src/ObfuscationPipeline.cpp
-  src/Substitution.cpp
-  src/BogusControlFlow.cpp
-  src/SplitBasicBlock.cpp
-  src/Flattening.cpp
-  src/MBAUtils.cpp
-  src/MBAObfuscation.cpp
-  src/ConstantEncryption.cpp
-  src/SemanticDiffusion.cpp
-  src/FunctionMerging.cpp
-  src/StringEncryption.cpp
-  src/VirtualCall.cpp
-  src/AntiDecompiler.cpp
-  src/ADec/ArchBackend.cpp
-  src/ADec/Arch_X86_64.cpp
-  src/ADec/Arch_AArch64.cpp
-  src/ADec/GadgetPool.cpp
-  src/ADec/Technique.cpp
-  src/ADec/Tech_AsmGadgets.cpp
-  src/ADec/Tech_IndirectBr.cpp
-  src/ADec/Tech_DeadDecoy.cpp
-  src/ADec/Tech_StackPollution.cpp
-  src/ADec/Tech_CallTrampoline.cpp
-  src/ADec/Tech_AliasConfusion.cpp
-  src/ADec/Tech_FakeLoop.cpp
-  src/ADec/Tech_ConstLaunder.cpp
-  src/AntiOptimizationShield.cpp
-  src/VMPass.cpp
-  src/VMPass_Emitter.cpp
-  src/VMPass_Verifier.cpp
-  src/VMPass_Impl.cpp
-  src/VMPass_AntiDebug.cpp
-  src/VMPass_Crypto.cpp
-  src/VMPass_Dispatch.cpp
-  src/VMPass_Handlers.cpp
-  src/VMPass_Harden.cpp
-  src/VMPass_Nested.cpp
-  src/VMPass_Wrapper.cpp
-  src/VMPass_AggNorm.cpp
-  src/VMPass_Decoys.cpp
-  src/EHUtils.cpp
-  src/TargetCompat.cpp
-  src/FunctionObfContextAnalysis.cpp
-  src/ObfuscationAnnotationAnalysis.cpp
-  src/ObfuscationOptions.cpp
-  src/ObfuscationConfig.cpp
+  # --- support: shared infrastructure ---
+  src/support/Utils.cpp
+  src/support/OpaqueUtils.cpp
+  src/support/MBAUtils.cpp
+  src/support/ObfDebug.cpp
+  src/support/ObfMetrics.cpp
+  src/support/ObfReport.cpp
+  src/support/EHUtils.cpp
+  src/support/TargetCompat.cpp
+
+  # --- pipeline: config / options / analysis / orchestration ---
+  src/pipeline/ObfuscationPipeline.cpp
+  src/pipeline/ObfuscationConfig.cpp
+  src/pipeline/ObfuscationOptions.cpp
+  src/pipeline/ObfuscationAnnotationAnalysis.cpp
+  src/pipeline/FunctionObfContextAnalysis.cpp
+
+  # --- passes: the obfuscation transformations ---
+  src/passes/Substitution.cpp
+  src/passes/BogusControlFlow.cpp
+  src/passes/SplitBasicBlock.cpp
+  src/passes/Flattening.cpp
+  src/passes/MBAObfuscation.cpp
+  src/passes/ConstantEncryption.cpp
+  src/passes/SemanticDiffusion.cpp
+  src/passes/FunctionMerging.cpp
+  src/passes/StringEncryption.cpp
+  src/passes/VirtualCall.cpp
+  src/passes/AntiDecompiler.cpp
+  src/passes/AntiOptimizationShield.cpp
+
+  # --- adecomp: anti-decompiler techniques ---
+  src/adecomp/ArchBackend.cpp
+  src/adecomp/Arch_X86_64.cpp
+  src/adecomp/Arch_AArch64.cpp
+  src/adecomp/GadgetPool.cpp
+  src/adecomp/Technique.cpp
+  src/adecomp/Tech_AsmGadgets.cpp
+  src/adecomp/Tech_IndirectBr.cpp
+  src/adecomp/Tech_DeadDecoy.cpp
+  src/adecomp/Tech_StackPollution.cpp
+  src/adecomp/Tech_CallTrampoline.cpp
+  src/adecomp/Tech_AliasConfusion.cpp
+  src/adecomp/Tech_FakeLoop.cpp
+  src/adecomp/Tech_ConstLaunder.cpp
+
+  # --- vm: code virtualisation engine ---
+  src/vm/VMPass.cpp
+  src/vm/VMPass_Emitter.cpp
+  src/vm/VMPass_Verifier.cpp
+  src/vm/VMPass_Impl.cpp
+  src/vm/VMPass_AntiDebug.cpp
+  src/vm/VMPass_Crypto.cpp
+  src/vm/VMPass_Dispatch.cpp
+  src/vm/VMPass_Handlers.cpp
+  src/vm/VMPass_Harden.cpp
+  src/vm/VMPass_Nested.cpp
+  src/vm/VMPass_Wrapper.cpp
+  src/vm/VMPass_AggNorm.cpp
+  src/vm/VMPass_Decoys.cpp
 
   # Registration entry point (getObfuscatorPluginInfo / llvmGetPassPluginInfo)
   # and the legacy-workflow compatibility layer.
@@ -158,7 +174,7 @@ set(OBF_SOURCES
 )
 
 if(OBF_ENABLE_RDTSC_STRETCH)
-  list(APPEND OBF_SOURCES src/ADec/Tech_RdtscStretch.cpp)
+  list(APPEND OBF_SOURCES src/adecomp/Tech_RdtscStretch.cpp)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -166,10 +182,10 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(LLVMObfuscator SHARED ${OBF_SOURCES})
 
-# The module's own headers (src/include/llvm/Transforms/Obfuscator/**) and the
+# The module's own headers (include/llvm/Transforms/Obfuscator/**) and the
 # generated AES bitcode header (build/src/aes_stub/aes_stub_bc.inc).
 target_include_directories(LLVMObfuscator PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/include
+  ${CMAKE_SOURCE_DIR}/include
   ${CMAKE_SOURCE_DIR}/src
   ${CMAKE_CURRENT_BINARY_DIR}/src/aes_stub)
 

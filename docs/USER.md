@@ -353,7 +353,7 @@ All parameters are optional; unspecified parameters use their defaults.
 
 The structural passes below are illustrated on a single 18-block sample function
 (`obf_target`), rendered straight from the obfuscator's own CFG report
-([`utils/cfg_svg.py`](../utils/cfg_svg.py)). Each *after* graph accents the blocks the
+([`tests/cfg_svg.py`](../tests/cfg_svg.py)). Each *after* graph accents the blocks the
 pass **injected** (cyan) versus the original blocks (indigo). This is the shared baseline:
 
 <p align="center">
@@ -480,11 +480,11 @@ runtime cost.
 obfuscator rebuild required:
 
 ```sh
-python utils/mba_sle_gen.py --n 256 --out my_pool.txt   # mints + vets a fresh pool
+python tests/mba_sle_gen.py --n 256 --out my_pool.txt   # mints + vets a fresh pool
 export XOLLVM_SLE_POOL=$PWD/my_pool.txt                  # next opt/clang run uses it
 ```
 
-`utils/mba_sle_verify.py` re-checks that a pool file is all exact runtime zeros.
+`tests/mba_sle_verify.py` re-checks that a pool file is all exact runtime zeros.
 
 ---
 

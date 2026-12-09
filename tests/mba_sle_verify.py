@@ -2,7 +2,7 @@
 """
 mba_sle_verify.py — re-verify a shipped SLE pool file (or the fallback header).
 
-Reads utils/sle_pool.txt (or --pool PATH) and checks every entry is an EXACT
+Reads tests/sle_pool.txt (or --pool PATH) and checks every entry is an EXACT
 runtime zero over the exhaustive int32 stress set + random pairs. This is the
 regression gate that a hand-edit / corruption / bad regen of the pool cannot
 slip past — the generator vets at mint time, this re-vets what actually ships.

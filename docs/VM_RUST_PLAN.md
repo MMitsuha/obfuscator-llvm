@@ -195,7 +195,7 @@ no unwind edges). Two tracks:
 
 ## 5. Phase 3 — verification (interleaved with Phases 0-2)
 
-- **3.1** `utils/cases/vm.py` + `utils/gates/vm.py`: Rust-shape cases —
+- **3.1** `tests/cases/vm.py` + `tests/gates/vm.py`: Rust-shape cases —
   aggregate param/return, insertvalue chains, sret trampoline calls,
   fshl/fshr, ctpop, with.overflow add/sub/mul, ptr icmp, i1 ret/store/arg,
   noalias.scope strip; each run through the rustc round trip at -O0 and
@@ -211,7 +211,7 @@ no unwind edges). Two tracks:
 ## 6. Attribution & license
 
 amice is Apache-2.0; this tree is Apache-2.0 with LLVM Exceptions
-(`LICENSE-XOLLVM.TXT`) — compatible. The plan borrows *design ideas*
+(`LICENSES/LICENSE-XOLLVM.TXT`) — compatible. The plan borrows *design ideas*
 (aggregate→leaf-slot binding, dual-result overflow lowering, native
 thunks, safe-skip contract, frame spill), not code; note the reference in
 `docs/XOLLVM-MERGE.md`-style deviation records when the work lands.
@@ -310,7 +310,7 @@ numbers are in §8.5; where they differ from this table, §8.5 is authoritative.
 Per §6: amice (Apache-2.0) informed the DESIGN only — aggregate→leaf-slot
 binding, native thunks for aggregate returns, the safe-skip contract, and the
 register-pressure model behind §8.2. No amice code was ported; this tree
-remains Apache-2.0 with LLVM Exceptions (`LICENSE-XOLLVM.TXT`).
+remains Apache-2.0 with LLVM Exceptions (`LICENSES/LICENSE-XOLLVM.TXT`).
 
 ### 8.5 Independent audit, 2026-12-09 — three defects fixed, one open
 
@@ -395,11 +395,11 @@ reach the engine attribute-free. (A callee reached through a mutable global
 function pointer remains unresolvable statically; such a function should be
 checked against the report's skip reasons if it misbehaves.)
 
-*Why the suite never caught it*: `utils/programs/vm/aggr.c.tmpl` uses a 16-byte
+*Why the suite never caught it*: `tests/programs/vm/aggr.c.tmpl` uses a 16-byte
 `Pair` — returned in x0/x1 with no `sret` attribute. Every aggregate test in the
 tree was therefore on the wrong side of the ABI threshold.
 *New regression net*: `rt_vm_v7_aggcc` + gate `vm_cc_tramp_present`
-(`utils/programs/vm/aggcc.c.tmpl`) — 24- and 32-byte structs, mixed
+(`tests/programs/vm/aggcc.c.tmpl`) — 24- and 32-byte structs, mixed
 int/float leaves, and an out-parameter control that must agree with the sret
 path. Verified to fail without the fix and pass with it.
 
@@ -761,7 +761,7 @@ function. Three more LLVM 23 API divergences surfaced while implementing:
 
 **Validation.**
 
-- `utils/programs/vm/vec_ir_probe.ll` (committed): 18 hand-written shape
+- `tests/programs/vm/vec_ir_probe.ll` (committed): 18 hand-written shape
   functions + a step-printing differential driver `main`. Measured: 14
   virtualised with EVERY printed accumulator step matching the native build
   (loadstore, insert/extract, shuffle incl. cross-input lanes, poison-lane

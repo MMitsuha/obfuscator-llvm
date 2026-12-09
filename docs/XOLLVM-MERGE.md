@@ -26,7 +26,7 @@ of the new engine:
   as a directly-runnable pass (`opt -passes=mba`, ...). Requesting one
   publishes an accumulated global spec via `setObfGlobalSpecOverride()`.
 - **Global-spec override + fallback config.** The annotation analysis
-  (`src/ObfuscationAnnotationAnalysis.{h,cpp}`, marked additions) consults
+  (`src/pipeline/ObfuscationAnnotationAnalysis.cpp`, marked additions) consults
   the override when `-obf-all` is unset, and `getObfCache`/`getObfConfig`
   synthesize a per-module fallback cache from it when no module-level
   analysis run precedes the passes (the bare `-passes=<name>` / env-var
@@ -61,13 +61,13 @@ plus its include; everything else there is upstream.
 
 | File | Fix | Why |
 | --- | --- | --- |
-| `src/Flattening.cpp` | `F.dump()` → `errs() << F` in the `#ifndef NDEBUG` verification path | `llvm::Value::dump()` is not exported by every libLLVM build (Homebrew's shared library omits it) → plugin link failure |
-| `src/StringEncryption.cpp` | dead-AES-chain cleanup moved into `StringEncryptionPass::run()` (all exit paths) + unreferenced `__aes_key_a/b` declarations dropped | `linkStub()` pulls in the whole AES stub; the chacha path's early returns (e.g. "no encryptable strings") left a dead `__aes_decrypt` with unresolved provider references → `undefined symbol ___aes_key_a` at final link |
-| `src/StringEncryption.cpp` | `stringPointerEscapes()` intra-procedural escape analysis; escaping strings are left in plaintext (persistent-global strings exempt) | the stack-buffer replacement dangles when the string pointer escapes the function — e.g. clang `-O0` turns `return w ? "a" : "b";` into select-of-pointers + `ret` → caller reads scrubbed/dead stack memory |
-| `src/OpaqueUtils.cpp` | `pickI32FromContext()` uses `getTerminatorOrNull()` | `adec`'s deadDecoy erases a split block's unconditional branch before building its opaque cond-br; a block whose first real instruction was the split point ends up empty and terminator-less → assertion (`cannot get terminator of non-well-formed block`), seed-dependent, reproducible with `opt -passes=obfuscation` on `-O0` IR |
-| `src/VMPass_Emitter.cpp` + `src/VMPass_AggNorm.cpp` | variadic-call handling: direct variadic call sites are forwarded through module-cached `@__obf_vm_vtramp_` trampolines (`VMImpl::trampolineVarargCalls`, runs regardless of the `aggregates` knob); the emitter's guard is narrowed to a backstop for variadic **indirect** calls (no resolvable callee), which safe-skip | upstream's uniform all-fixed call marshalling emits an indirect call with no vararg tail, so on AArch64-Darwin the callee's `va_start` reads an unsaved area (upstream's own `rt_vm_v7_call_vararg` fails its runtime comparison on AArch64 against a **pristine** upstream build; reproduced in pure C without the obfuscator). The trampoline's body calls the callee as a direct `Function*` with the declared variadic type, letting the backend apply the target's convention. See docs/VM_RUST_PLAN.md §8.7(B) |
-| `src/Utils.cpp` + `src/Flattening.cpp` | `demoteForCFGChange` convergence guard (capped rounds, `ConvergedOut` flag); flattening leaves the function unflattened on non-convergence | the demote-to-stack cascade never terminates on invoke/landingpad shapes: rustc `-O0` mains (personality + `invoke`) loop `opt -passes=flattening` forever (pristine upstream hangs identically — `scripts/rust-obf.sh -O 0` with `flattening` hung for minutes). Partial demotions are semantically neutral; `promoteDemotedAllocas` restores SSA on the failure path |
-| `src/ObfuscationPipeline.cpp` | symmetric `conflicts` declaration: `flattening` now also lists `vm` | `enforceConflicts` fires once per pair via a `p < c` guard, which requires BOTH sides declared; upstream only declared `vm.conflicts={flattening}`, so `-obf-all="vm,flattening"` silently ran two whole-CFG rewriters over the same function instead of the documented fatal ("vm conflicts with flattening", docs/USER.md). Now: `LLVM ERROR: conflicting passes both enabled: 'flattening' and 'vm'` |
+| `src/passes/Flattening.cpp` | `F.dump()` → `errs() << F` in the `#ifndef NDEBUG` verification path | `llvm::Value::dump()` is not exported by every libLLVM build (Homebrew's shared library omits it) → plugin link failure |
+| `src/passes/StringEncryption.cpp` | dead-AES-chain cleanup moved into `StringEncryptionPass::run()` (all exit paths) + unreferenced `__aes_key_a/b` declarations dropped | `linkStub()` pulls in the whole AES stub; the chacha path's early returns (e.g. "no encryptable strings") left a dead `__aes_decrypt` with unresolved provider references → `undefined symbol ___aes_key_a` at final link |
+| `src/passes/StringEncryption.cpp` | `stringPointerEscapes()` intra-procedural escape analysis; escaping strings are left in plaintext (persistent-global strings exempt) | the stack-buffer replacement dangles when the string pointer escapes the function — e.g. clang `-O0` turns `return w ? "a" : "b";` into select-of-pointers + `ret` → caller reads scrubbed/dead stack memory |
+| `src/support/OpaqueUtils.cpp` | `pickI32FromContext()` uses `getTerminatorOrNull()` | `adec`'s deadDecoy erases a split block's unconditional branch before building its opaque cond-br; a block whose first real instruction was the split point ends up empty and terminator-less → assertion (`cannot get terminator of non-well-formed block`), seed-dependent, reproducible with `opt -passes=obfuscation` on `-O0` IR |
+| `src/vm/VMPass_Emitter.cpp` + `src/vm/VMPass_AggNorm.cpp` | variadic-call handling: direct variadic call sites are forwarded through module-cached `@__obf_vm_vtramp_` trampolines (`VMImpl::trampolineVarargCalls`, runs regardless of the `aggregates` knob); the emitter's guard is narrowed to a backstop for variadic **indirect** calls (no resolvable callee), which safe-skip | upstream's uniform all-fixed call marshalling emits an indirect call with no vararg tail, so on AArch64-Darwin the callee's `va_start` reads an unsaved area (upstream's own `rt_vm_v7_call_vararg` fails its runtime comparison on AArch64 against a **pristine** upstream build; reproduced in pure C without the obfuscator). The trampoline's body calls the callee as a direct `Function*` with the declared variadic type, letting the backend apply the target's convention. See docs/VM_RUST_PLAN.md §8.7(B) |
+| `src/support/Utils.cpp` + `src/passes/Flattening.cpp` | `demoteForCFGChange` convergence guard (capped rounds, `ConvergedOut` flag); flattening leaves the function unflattened on non-convergence | the demote-to-stack cascade never terminates on invoke/landingpad shapes: rustc `-O0` mains (personality + `invoke`) loop `opt -passes=flattening` forever (pristine upstream hangs identically — `scripts/rust-obf.sh -O 0` with `flattening` hung for minutes). Partial demotions are semantically neutral; `promoteDemotedAllocas` restores SSA on the failure path |
+| `src/pipeline/ObfuscationPipeline.cpp` | symmetric `conflicts` declaration: `flattening` now also lists `vm` | `enforceConflicts` fires once per pair via a `p < c` guard, which requires BOTH sides declared; upstream only declared `vm.conflicts={flattening}`, so `-obf-all="vm,flattening"` silently ran two whole-CFG rewriters over the same function instead of the documented fatal ("vm conflicts with flattening", docs/USER.md). Now: `LLVM ERROR: conflicting passes both enabled: 'flattening' and 'vm'` |
 
 ## 3. Build system
 
@@ -96,7 +96,7 @@ repository ships the loadable-plugin workflow only. The upstream
 port `src/` into an LLVM tree and re-create that wiring.
 
 `scripts/run-xollvm-tests.sh` runs upstream's runtime suite
-(`utils/obf_runtime_tests.py`, vendored unmodified under `utils/`) against
+(`tests/obf_runtime_tests.py`, vendored unmodified under `tests/`) against
 the loadable plugin via a shim `bin/` dir that injects
 `-load-pass-plugin` into every `opt` invocation (the suite otherwise assumes
 a built-in toolchain). Budget/strict-skips tests need
@@ -125,7 +125,7 @@ and workflows are preserved by the compatibility layer (section 1).
 - `scripts/rust-obf.sh --verify -O 0 -p bogus,substitution,split-basic-blocks,flattening`:
   outputs match (this is the workflow the flattening convergence guard fixed;
   it hung for minutes on pristine upstream).
-- `utils/` suite via `scripts/run-xollvm-tests.sh --quick --seeds 1,2
+- `tests/` suite via `scripts/run-xollvm-tests.sh --quick --seeds 1,2
   --obf-report ...`: 227 tests. Remaining reds are upstream/platform, not
   merge regressions: 6× `bindadeb` gates (expect the Windows-only
   `IsDebuggerPresent` API on macOS/Linux) and `rt_vm_v7_call_vararg` (fails

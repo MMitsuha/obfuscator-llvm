@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the xollvm runtime test suite (utils/obf_runtime_tests.py and friends)
+# Run the xollvm runtime test suite (tests/obf_runtime_tests.py and friends)
 # against this repository's loadable plugin.
 #
 # The suite expects a toolchain with the obfuscator built in (its upstream CI
@@ -53,4 +53,4 @@ exec "$LLVM_BIN/opt" -load-pass-plugin="$PLUGIN" "\$@"
 EOF
 chmod +x "$SHIM/bin/opt"
 
-exec python3 "$REPO_ROOT/utils/obf_runtime_tests.py" --build-dir "$SHIM" "$@"
+exec python3 "$REPO_ROOT/tests/obf_runtime_tests.py" --build-dir "$SHIM" "$@"

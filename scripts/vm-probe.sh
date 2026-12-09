@@ -253,13 +253,13 @@ run_probe_b() { # run_probe_b <label> <rustc opts for the obf crate> <cargo args
 
 # =================================================================== Probe V
 # The item-2 vector-instruction differential probe: the committed hand-written
-# IR (utils/programs/vm/vec_ir_probe.ll -- 18 shape functions + a step-printing
+# IR (tests/programs/vm/vec_ir_probe.ll -- 18 shape functions + a step-printing
 # driver main). Base vs obfuscated must print identical accumulator steps;
 # the [vm] outcome counts show which shapes virtualise and which safe-skip
 # with recorded reasons (i1-lane vectors -- bit-packed by the data layout --
 # and non-constant lane indices).
 run_probe_v() {
-  local src="$REPO_ROOT/utils/programs/vm/vec_ir_probe.ll"
+  local src="$REPO_ROOT/tests/programs/vm/vec_ir_probe.ll"
   local out="$WORK/probe_v.log"
   if [ ! -f "$src" ]; then echo "  Probe V: $src missing"; return; fi
   clang -O0 -x ir "$src" -o "$WORK/probe_v.base" 2>"$out" || {

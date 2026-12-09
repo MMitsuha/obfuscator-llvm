@@ -445,7 +445,7 @@ def render_vm_v7_aggr_program(annotation: str) -> str:
 def render_vm_v7_aggcc_program(annotation: str) -> str:
     # Calling-convention attribute coverage: >16-byte aggregate returns/params
     # (the sret shape) that the 16-byte vm.aggr struct never produces. See the
-    # header comment in utils/programs/vm/aggcc.c.tmpl.
+    # header comment in tests/programs/vm/aggcc.c.tmpl.
     return programs.render("vm.aggcc", annotation=annotation)
 
 
@@ -453,7 +453,7 @@ def render_vm_v7_aggret_program(annotation: str) -> str:
     # Aggregate-return rollback coverage (§8.5 defect (4)): a skipped
     # function with an aggregate return must hand back real values, not the
     # undef placeholder the normaliser swapped in. See the header comment in
-    # utils/programs/vm/aggret.c.tmpl.
+    # tests/programs/vm/aggret.c.tmpl.
     return programs.render("vm.aggret", annotation=annotation)
 
 
@@ -461,7 +461,7 @@ def render_vm_v7_aggesc_program(annotation: str) -> str:
     # Aggregate-normalisation clean-skip coverage: a function whose aggregates
     # cannot all be represented must be left byte-identical (no half-run
     # rewrites, no doubly executed side effects). See the header comment in
-    # utils/programs/vm/aggesc.c.tmpl.
+    # tests/programs/vm/aggesc.c.tmpl.
     return programs.render("vm.aggesc", annotation=annotation)
 
 
@@ -474,8 +474,8 @@ def render_vm_v7_vecs_program(annotation: str) -> str:
     # extensions emit add/shl/xor/and <4 x i32>, shufflevector, convertvector
     # round trips, vector loads/stores, a loop-carried vector phi and
     # <4 x i32>-returning helpers (case-3 sret trampolines). See the header
-    # comment in utils/programs/vm/vecs.c.tmpl; the hand-written IR probe
-    # utils/programs/vm/vec_ir_probe.ll covers the C-inexpressible shapes
+    # comment in tests/programs/vm/vecs.c.tmpl; the hand-written IR probe
+    # tests/programs/vm/vec_ir_probe.ll covers the C-inexpressible shapes
     # (insertelement/extractelement, i1 masks, vector-condition selects).
     return programs.render("vm.vecs", annotation=annotation)
 
@@ -485,7 +485,7 @@ def render_vm_v7_narith_program(annotation: str) -> str:
     # _BitInt(8)/_BitInt(16) emit native-width add/sub/mul nsw at both widths
     # (C integer promotion would widen char arithmetic to i32), plus narrow
     # signed/unsigned compares, zext/trunc chains and narrow store/load
-    # locals. See the header comment in utils/programs/vm/narith.c.tmpl.
+    # locals. See the header comment in tests/programs/vm/narith.c.tmpl.
     return programs.render("vm.narith", annotation=annotation)
 
 

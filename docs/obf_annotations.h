@@ -135,7 +135,7 @@
  *   sleReplace       [0/1]          drop noise-slot inflation, use SLE zeros only
  *   sleCount         [1-8]          SLE forms per site
  *   sleWeight        [0-100]        % chance to inject SLE zeros per site
- *      SLE pool loads from $XOLLVM_SLE_POOL (regen: utils/mba_sle_gen.py),
+ *      SLE pool loads from $XOLLVM_SLE_POOL (regen: tests/mba_sle_gen.py),
  *      else a compiled-in default. Recommended: mba(sle=1,sleReplace=1,sleCount=1)
  *
  *   e.g.  OBF("mba(prob=90, depth=3, enableNonLinear=1)")

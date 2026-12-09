@@ -1133,7 +1133,7 @@ opt -passes=obfuscation -S test.ll -o test.obf.ll \
   -obf-seed=1 -obf-deterministic -obf-verify \
   -obf-report-dir=obf_report
 
-python utils/obf_report_html.py \
+python tests/obf_report_html.py \
   --json obf_report/obf_report.json \
   --out  obf_report/obf_report.html \
   --renderer dot
@@ -1212,7 +1212,7 @@ To add a new opcode:
    opcode. A missing size entry makes the verifier report truncation on valid bytecode.
 6. If the opcode should participate in nested virtualisation, add a `__vm_h_<op>` helper and its
    entry in `kNestedHelperOrder` (`VMPass_Impl.h`) + factory in `VMPass_Nested.cpp`.
-7. Add a runtime test case in `utils/cases/vm.py` (+ gate in `utils/gates/vm.py`) that exercises
+7. Add a runtime test case in `tests/cases/vm.py` (+ gate in `tests/gates/vm.py`) that exercises
    the new instruction type.
 8. Update this document and the ISA tables above.
 

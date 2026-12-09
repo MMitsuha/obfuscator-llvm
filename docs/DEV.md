@@ -456,7 +456,7 @@ a config struct to `ObfuscationConfig.h/.cpp` (model after an existing one — r
 this sentence, for the current pattern); register the canonical ID + aliases in `PassIds.h`;
 register the pass itself in `registration/ObfPasses.inc`; wire ordering + dispatch in
 `ObfuscationPipeline.cpp` (see the field-semantics warning above — this is the single most common
-place new passes go wrong); extend the runtime suite in `utils/cases/` + `utils/gates/`, never as
+place new passes go wrong); extend the runtime suite in `tests/cases/` + `tests/gates/`, never as
 a standalone test file.
 
 ---

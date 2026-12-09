@@ -8,5 +8,5 @@ storage constraints incompatible with replacing or modifying the global.
 This deliberately conservative rule also excludes ordinary strings deliberately
 placed in custom sections. Unsectioned application strings remain eligible.
 
-Run `python3 utils/test_string_sections.py --compiler clang++ --plugin /path/to/Obfuscator.so`
+Run `python3 tests/test_string_sections.py --compiler clang++ --plugin /path/to/Obfuscator.so`
 to check metadata preservation and continued encryption for all three ciphers.

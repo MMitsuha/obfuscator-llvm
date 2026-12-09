@@ -17,7 +17,7 @@ across translation units while retaining distinct decryption constructors/keys
 would corrupt it. Local string literals in externally visible tables remain
 supported. Existing metadata and address-as-integer exclusions still apply.
 
-Run `python3 utils/test_global_strings.py --compiler clang++ --plugin /path/to/Obfuscator.so`.
+Run `python3 tests/test_global_strings.py --compiler clang++ --plugin /path/to/Obfuscator.so`.
 It links two translation units, checks early startup and retained pointer
 identity, checks shared ODR storage, and verifies plaintext removal and identical
 runtime output for all three ciphers.

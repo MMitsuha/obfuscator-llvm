@@ -12,4 +12,4 @@ and growth-budget checks still apply. This affects the current module: compile
 all desired translation units with the same flags. Precompiled libraries are
 not rewritten.
 
-Regression: `python3 utils/test_whole_program.py --compiler clang++ --plugin /path/to/Obfuscator.so`.
+Regression: `python3 tests/test_whole_program.py --compiler clang++ --plugin /path/to/Obfuscator.so`.
