@@ -44,32 +44,40 @@ The passes:
 ```
 .
 ├── CMakeLists.txt          builds the plugin (+ optional dummy)
+├── include/                public headers (llvm/Transforms/Obfuscator/**)
 ├── src/                    the plugin
 │   ├── registration/       PluginEntry.cpp (pass registration) +
 │   │                       LegacyCompat.cpp (classic workflow compat layer)
-│   ├── *.cpp               the xollvm engine: one file per pass
+│   ├── passes/             the obfuscation transformations, one file per pass
 │   │                       (BogusControlFlow, Substitution, SplitBasicBlock,
 │   │                        Flattening, MBAObfuscation, ConstantEncryption,
 │   │                        SemanticDiffusion, VirtualCall, AntiDecompiler,
 │   │                        AntiOptimizationShield, StringEncryption,
-│   │                        FunctionMerging, VMPass_*, Obfuscation*, ...)
-│   ├── ADec/               anti-decompiler technique/gadget backends
+│   │                        FunctionMerging)
+│   ├── vm/                 code virtualisation engine (VMPass*)
+│   ├── adecomp/            anti-decompiler technique/gadget backends
+│   ├── support/            shared infrastructure (RNG, opaque predicates,
+│   │                       metrics, reporting, EH / target compat)
+│   ├── pipeline/           config / options / annotation analysis / orchestration
 │   ├── aes_stub/           AES-CTR/ChaCha20 runtime stub (compiled to
 │   │                       bitcode at build time, embedded, linked by
 │   │                       strenc/vm at pass runtime)
-│   ├── include/            public headers (llvm/Transforms/Obfuscator/**)
 │   └── Dummy.cpp           a minimal plugin, for testing (BUILD_DUMMY=ON)
 ├── scripts/
+│   ├── build.sh            configure + build the plugin (auto-detects LLVM)
 │   ├── cargo-obf-wrapper   cargo rustc-wrapper: obfuscate during `cargo build`
 │   ├── rust-obf.sh         one-command obfuscation of a standalone .rs file
 │   ├── verify.sh           plugin regression matrix (C + Rust, every pass)
 │   ├── verify-cargo.sh     end-to-end check for the cargo wrapper
+│   ├── vm-probe.sh         VM virtualisation differential probe
 │   └── run-xollvm-tests.sh the xollvm runtime test suite against the plugin
-├── utils/                  xollvm test suite + report tools (python)
+├── tests/                  xollvm test suite + report tools (python)
 ├── examples/
 │   └── cargo-demo/         a ready-to-build cargo project
+├── LICENSES/               third-party licences (xollvm, obfuscator-llvm)
 └── docs/
     ├── USER.md             annotation-driven usage guide (xollvm)
+    ├── BUILD.md            build instructions
     ├── VM.md, FMERGE.md, whole-program.md, ...   pass deep-dives
     ├── obf_annotations.h   drop-in OBF() macro cheat-sheet
     ├── XOLLVM-MERGE.md     what this repository changed vs upstream xollvm
@@ -103,14 +111,23 @@ brew install llvm
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 ```
 
-Then, to compile the plugin:
+Then, to compile the plugin — the bundled script auto-detects your LLVM
+install (Homebrew, `llvm-config` on `PATH`, or the usual prefixes) and builds
+into `build/`:
+
+```
+./scripts/build.sh                  # Release;  --help lists every option
+./scripts/build.sh -t Debug --clean # fresh Debug build
+```
+
+Or drive CMake directly:
 
 ```
 git clone https://github.com/MMitsuha/obfuscator-llvm.git
 cd obfuscator-llvm
 
 mkdir -p build && cd build
-cmake -G "Ninja" -DLLVM_DIR=/opt/llvm/lib/cmake ..
+cmake -G "Ninja" -DLLVM_DIR=/opt/llvm/lib/cmake/llvm ..
 ninja -j$(nproc)
 ```
 
@@ -497,7 +514,7 @@ runtime suite is not part of CI):
   dropped `printf`s — upstream's own `rt_vm_v7_call_vararg` fails its runtime
   comparison on AArch64 against a pristine build). This repository guards it:
   a function containing a variadic call is left **native** instead of being
-  virtualized (`src/VMPass_Emitter.cpp`, "Vararg-call guard"). Remove the
+  virtualized (`src/vm/VMPass_Emitter.cpp`, "Vararg-call guard"). Remove the
   guard once the handler is fixed upstream.
 - **`vm` anti-debug binding gates on non-Windows.** The `vm_bindadeb_ctor_present`
   suite gates look for `IsDebuggerPresent` (a Windows API) inside the VM's
@@ -510,7 +527,7 @@ runtime suite is not part of CI):
   the address of such a slot escape, would see a dangling pointer. Pointers
   that are returned, stored to non-local memory, or retained in global
   initializers are detected and those strings are left in plaintext
-  (`stringPointerEscapes` in `src/StringEncryption.cpp`).
+  (`stringPointerEscapes` in `src/passes/StringEncryption.cpp`).
 - **`flattening` skips non-converging functions.** Where the SSA
   demote-to-stack cascade does not terminate (upstream bug on
   invoke/landingpad shapes — rustc `-O0` mains with a personality), the
@@ -529,9 +546,9 @@ This project started from [`Obfuscator-LLVM`](https://github.com/obfuscator-llvm
 ([HEIG-VD](https://heig-vd.ch/international)).
 
 Since the xollvm merge, the plugin engine is [`und3ath/xollvm`](https://github.com/und3ath/xollvm)
-(Apache-2.0 WITH LLVM-exception, see [LICENSE-XOLLVM.TXT](LICENSE-XOLLVM.TXT));
+(Apache-2.0 WITH LLVM-exception, see [LICENSE-XOLLVM.TXT](LICENSES/LICENSE-XOLLVM.TXT));
 the legacy obfuscator-llvm code that remains (scripts, tooling, the original
 pass lineage) is under the UIUC/NCSA-style
-[Obfuscator-LLVM license](LICENSE-OBFUSCATOR.TXT). Changes this repository
+[Obfuscator-LLVM license](LICENSES/LICENSE-OBFUSCATOR.TXT). Changes this repository
 made on top of upstream xollvm are listed in
 [docs/XOLLVM-MERGE.md](docs/XOLLVM-MERGE.md).
